@@ -46,8 +46,14 @@ export async function fetchQueue() {
   return data ?? [];
 }
 
-export async function addSong({ query, requestedBy }) {
-  const cleanQuery = query.trim();
+export async function addSong({
+  query,
+  requestedBy,
+  songCode = '',
+  songTitle = '',
+  songArtist = '',
+}) {
+  const cleanQuery = (query || '').trim();
   const cleanName = (requestedBy || '').trim();
   if (!cleanQuery) throw new Error('กรุณากรอกชื่อเพลงหรือรหัสเพลง');
 
@@ -56,6 +62,9 @@ export async function addSong({ query, requestedBy }) {
     const newItem = {
       id: crypto.randomUUID(),
       query: cleanQuery,
+      song_code: songCode,
+      song_title: songTitle,
+      song_artist: songArtist,
       requested_by: cleanName,
       status: 'pending',
       error_message: '',
@@ -71,6 +80,9 @@ export async function addSong({ query, requestedBy }) {
     .from('songs_queue')
     .insert({
       query: cleanQuery,
+      song_code: songCode,
+      song_title: songTitle,
+      song_artist: songArtist,
       requested_by: cleanName,
       status: 'pending',
     })
@@ -78,6 +90,29 @@ export async function addSong({ query, requestedBy }) {
     .single();
   if (error) throw error;
   return data;
+}
+
+export async function fetchCatalogCount() {
+  if (!isConfigured) return 0;
+  const { count, error } = await supabase
+    .from('songs_catalog')
+    .select('code', { count: 'exact', head: true });
+  if (error) return 0;
+  return count ?? 0;
+}
+
+export async function searchCatalog(term) {
+  const clean = (term || '').trim().replaceAll(',', ' ');
+  if (!clean || !isConfigured) return [];
+  const pattern = `%${clean}%`;
+  const { data, error } = await supabase
+    .from('songs_catalog')
+    .select('code,title,artist,source')
+    .or(`title.ilike.${pattern},artist.ilike.${pattern},code.ilike.${pattern}`)
+    .order('title', { ascending: true })
+    .limit(20);
+  if (error) throw error;
+  return data ?? [];
 }
 
 export async function updateSongStatus(id, status, errorMessage = '') {

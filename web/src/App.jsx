@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   Check,
+  Database,
   Mic2,
   Play,
+  Plus,
   QrCode,
   RefreshCw,
   RotateCcw,
+  Search,
   Send,
   Settings2,
   Trash2,
@@ -19,8 +22,10 @@ import {
   clearQueue,
   deleteSong,
   fetchBridgeStatus,
+  fetchCatalogCount,
   fetchQueue,
   isConfigured,
+  searchCatalog,
   subscribeBridgeStatus,
   subscribeQueue,
   updateSongStatus,
@@ -39,6 +44,22 @@ function getInitialView() {
     : 'guest';
 }
 
+function SongQueueDisplay({ item }) {
+  const hasCatalogInfo = Boolean(item.song_title);
+  return (
+    <div className="queue-info">
+      <div className="queue-query">{hasCatalogInfo ? item.song_title : item.query}</div>
+      <div className="queue-meta">
+        {item.song_code ? <span className="code-badge">#{item.song_code}</span> : null}
+        {item.song_artist ? ` ${item.song_artist}` : ''}
+        {hasCatalogInfo && (item.song_artist || item.song_code) ? ' · ' : ''}
+        {item.requested_by ? `ขอโดย ${item.requested_by}` : 'ไม่ระบุชื่อ'}
+        {item.error_message ? ` · ${item.error_message}` : ''}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [view, setView] = useState(getInitialView);
   const [queue, setQueue] = useState([]);
@@ -49,6 +70,10 @@ export default function App() {
   const [feedback, setFeedback] = useState(null);
   const [bridge, setBridge] = useState(null);
   const [copied, setCopied] = useState(false);
+
+  const [catalogCount, setCatalogCount] = useState(0);
+  const [searchResults, setSearchResults] = useState([]);
+  const [searching, setSearching] = useState(false);
 
   const switchView = (next) => {
     setView(next);
@@ -75,9 +100,15 @@ export default function App() {
     }
   }, []);
 
+  const loadCatalogCount = useCallback(async () => {
+    const count = await fetchCatalogCount();
+    setCatalogCount(count);
+  }, []);
+
   useEffect(() => {
     loadQueue();
     loadBridge();
+    loadCatalogCount();
     const unsubQueue = subscribeQueue(loadQueue);
     const unsubBridge = subscribeBridgeStatus(loadBridge);
     const interval = setInterval(loadBridge, 15000);
@@ -86,7 +117,35 @@ export default function App() {
       unsubBridge();
       clearInterval(interval);
     };
-  }, [loadQueue, loadBridge]);
+  }, [loadQueue, loadBridge, loadCatalogCount]);
+
+  // Debounced live song catalog search
+  useEffect(() => {
+    const term = query.trim();
+    if (!term || catalogCount === 0) {
+      setSearchResults([]);
+      setSearching(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearching(true);
+    const timer = setTimeout(async () => {
+      try {
+        const rows = await searchCatalog(term);
+        if (!cancelled) setSearchResults(rows);
+      } catch {
+        if (!cancelled) setSearchResults([]);
+      } finally {
+        if (!cancelled) setSearching(false);
+      }
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [query, catalogCount]);
 
   const guestUrl = useMemo(() => {
     return `${window.location.origin}${window.location.pathname}#/`;
@@ -97,6 +156,31 @@ export default function App() {
     return Date.now() - new Date(bridge.last_seen).getTime() < 30000;
   }, [bridge]);
 
+  const handleSelectSong = async (song) => {
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      await addSong({
+        query: song.code,
+        songCode: song.code,
+        songTitle: song.title,
+        songArtist: song.artist || '',
+        requestedBy,
+      });
+      setQuery('');
+      setSearchResults([]);
+      setFeedback({
+        type: 'ok',
+        text: `เพิ่มเพลง "${song.title}" (#${song.code}) เข้าคิวแล้ว!`,
+      });
+      await loadQueue();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err.message || 'เพิ่มเพลงไม่สำเร็จ' });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!query.trim()) return;
@@ -105,6 +189,7 @@ export default function App() {
     try {
       await addSong({ query, requestedBy });
       setQuery('');
+      setSearchResults([]);
       setFeedback({
         type: 'ok',
         text: 'เพิ่มเพลงเข้าคิวแล้ว! ระบบจะส่งเข้าโปรแกรมคาราโอเกะให้อัตโนมัติ',
@@ -180,7 +265,10 @@ export default function App() {
         <main className="grid-guest">
           <section className="card">
             <div className="card-header">
-              <h2 className="card-title">เพิ่มเพลงเข้าคิว</h2>
+              <h2 className="card-title">
+                <Search size={18} />
+                ค้นหาและเพิ่มเพลงเข้าคิว
+              </h2>
               <span
                 className={`bridge-pill ${
                   bridgeOnline ? 'bridge-online' : 'bridge-offline'
@@ -193,18 +281,74 @@ export default function App() {
 
             <form className="form" onSubmit={handleSubmit}>
               <div className="field">
-                <label htmlFor="song-query">ชื่อเพลง / ศิลปิน / รหัสเพลง *</label>
+                <label htmlFor="song-query">
+                  ค้นหาชื่อเพลง / ศิลปิน / รหัสเพลง *
+                </label>
                 <input
                   id="song-query"
                   className="input"
                   type="text"
-                  placeholder="เช่น ใจสั่งมา เสก โลโซ หรือ รหัสเพลง 10245"
+                  placeholder={
+                    catalogCount > 0
+                      ? 'พิมพ์ชื่อเพลงหรือศิลปินเพื่อเลือกจากรายการ...'
+                      : 'เช่น ใจสั่งมา เสก โลโซ หรือ รหัสเพลง 10245'
+                  }
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   required
                   autoComplete="off"
                 />
               </div>
+
+              <div className="catalog-meta">
+                <Database size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
+                {catalogCount > 0
+                  ? `ค้นหาจากคลังเพลงจริง ${catalogCount.toLocaleString()} เพลง`
+                  : 'ยังไม่ได้ซิงก์รายชื่อเพลงจาก PC (รัน py sync_songs.py เพื่อเปิดค้นหาจากไฟล์จริง)'}
+              </div>
+
+              {query.trim() && catalogCount > 0 && (
+                <div className="search-results">
+                  {searching ? (
+                    <div className="search-status">กำลังค้นหาเพลง...</div>
+                  ) : searchResults.length === 0 ? (
+                    <div className="search-status">
+                      ไม่พบเพลงที่ตรงกับ &ldquo;{query.trim()}&rdquo; ในคลังเพลง
+                    </div>
+                  ) : (
+                    <ul className="search-list">
+                      {searchResults.map((song) => (
+                        <li
+                          key={song.code}
+                          className="search-item"
+                          onClick={() => !submitting && handleSelectSong(song)}
+                        >
+                          <div className="search-item-info">
+                            <div className="search-item-title">{song.title}</div>
+                            <div className="search-item-sub">
+                              <span className="code-badge">#{song.code}</span>
+                              {song.artist ? <span>{song.artist}</span> : null}
+                              {song.source ? <span>· {song.source}</span> : null}
+                            </div>
+                          </div>
+                          <button
+                            className="btn btn-primary btn-sm"
+                            type="button"
+                            disabled={submitting}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSelectSong(song);
+                            }}
+                          >
+                            <Plus size={14} />
+                            เลือก
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
 
               <div className="field">
                 <label htmlFor="requested-by">ชื่อคนขอเพลง (ไม่บังคับ)</label>
@@ -220,12 +364,16 @@ export default function App() {
               </div>
 
               <button
-                className="btn btn-primary"
+                className={catalogCount > 0 && searchResults.length > 0 ? 'btn btn-ghost' : 'btn btn-primary'}
                 type="submit"
                 disabled={submitting || !query.trim()}
               >
                 <Send size={16} />
-                {submitting ? 'กำลังส่ง...' : 'ส่งเพลงเข้าคิว'}
+                {submitting
+                  ? 'กำลังส่ง...'
+                  : catalogCount > 0
+                  ? 'ส่งข้อความที่พิมพ์เอง (กรณีไม่พบในลิสต์)'
+                  : 'ส่งเพลงเข้าคิว'}
               </button>
             </form>
 
@@ -259,14 +407,7 @@ export default function App() {
                   <li key={item.id} className="queue-item">
                     <div className="queue-item-main">
                       <span className="queue-num">{idx + 1}</span>
-                      <div className="queue-info">
-                        <div className="queue-query">{item.query}</div>
-                        <div className="queue-meta">
-                          {item.requested_by
-                            ? `ขอโดย ${item.requested_by}`
-                            : 'ไม่ระบุชื่อ'}
-                        </div>
-                      </div>
+                      <SongQueueDisplay item={item} />
                     </div>
                     <span className={`badge badge-${item.status}`}>
                       <span className="dot" />
@@ -309,6 +450,11 @@ export default function App() {
                 ? `Bridge ออนไลน์ (${bridge.mode})`
                 : 'Bridge ออฟไลน์'}
             </div>
+
+            <div className="bridge-pill bridge-offline">
+              <Database size={13} />
+              คลังเพลง: {catalogCount.toLocaleString()} เพลง
+            </div>
           </aside>
 
           <section className="card">
@@ -318,7 +464,10 @@ export default function App() {
                 <button
                   className="btn btn-ghost btn-sm"
                   type="button"
-                  onClick={loadQueue}
+                  onClick={() => {
+                    loadQueue();
+                    loadCatalogCount();
+                  }}
                 >
                   <RefreshCw size={14} />
                   รีเฟรช
@@ -343,15 +492,7 @@ export default function App() {
                   <li key={item.id} className="queue-item">
                     <div className="queue-item-main">
                       <span className="queue-num">{idx + 1}</span>
-                      <div className="queue-info">
-                        <div className="queue-query">{item.query}</div>
-                        <div className="queue-meta">
-                          {item.requested_by
-                            ? `ขอโดย ${item.requested_by}`
-                            : 'ไม่ระบุชื่อ'}
-                          {item.error_message ? ` · ${item.error_message}` : ''}
-                        </div>
-                      </div>
+                      <SongQueueDisplay item={item} />
                     </div>
 
                     <div className="actions-row">

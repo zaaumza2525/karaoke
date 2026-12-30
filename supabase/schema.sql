@@ -3,7 +3,10 @@
 
 create table if not exists public.songs_queue (
   id uuid primary key default gen_random_uuid(),
-  query text not null,                 -- ชื่อเพลง / ศิลปิน / รหัสเพลง ที่จะส่งเข้าโปรแกรม
+  query text not null,                 -- รหัสเพลงหรือชื่อเพลงที่จะส่งเข้าโปรแกรม
+  song_code text default '',           -- รหัสเพลงจริง (ถ้าเลือกจากลิสต์)
+  song_title text default '',          -- ชื่อเพลงจริง (ถ้าเลือกจากลิสต์)
+  song_artist text default '',         -- ศิลปิน (ถ้าเลือกจากลิสต์)
   requested_by text default '',        -- ชื่อคนขอเพลง (ไม่บังคับ)
   status text not null default 'pending'
     check (status in ('pending', 'sent', 'playing', 'done', 'error')),
@@ -13,8 +16,26 @@ create table if not exists public.songs_queue (
   updated_at timestamptz not null default now()
 );
 
+-- Safe migration for existing installations
+alter table public.songs_queue add column if not exists song_code text default '';
+alter table public.songs_queue add column if not exists song_title text default '';
+alter table public.songs_queue add column if not exists song_artist text default '';
+
 create index if not exists idx_songs_queue_status_pos
   on public.songs_queue (status, position asc);
+
+create table if not exists public.songs_catalog (
+  code text primary key,               -- รหัสเพลงจากไฟล์คาราโอเกะ เช่น 00123
+  title text not null,                 -- ชื่อเพลง
+  artist text not null default '',     -- ศิลปิน
+  source text not null default '',     -- ชนิดไฟล์ เช่น MIDI, NCN, XMK, MP4
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_songs_catalog_title
+  on public.songs_catalog (title);
+create index if not exists idx_songs_catalog_artist
+  on public.songs_catalog (artist);
 
 create table if not exists public.bridge_status (
   id text primary key,
@@ -25,10 +46,9 @@ create table if not exists public.bridge_status (
 
 -- Enable Row Level Security (single-room public QR access)
 alter table public.songs_queue enable row level security;
+alter table public.songs_catalog enable row level security;
 alter table public.bridge_status enable row level security;
 
--- Allow guests (anon) to view and add songs; allow admin/bridge to update/delete.
--- For production, consider protecting admin/bridge updates with a PIN or service_role key.
 drop policy if exists "public_read_queue" on public.songs_queue;
 create policy "public_read_queue"
   on public.songs_queue for select
@@ -50,6 +70,27 @@ create policy "public_delete_queue"
   on public.songs_queue for delete
   using (true);
 
+drop policy if exists "public_read_catalog" on public.songs_catalog;
+create policy "public_read_catalog"
+  on public.songs_catalog for select
+  using (true);
+
+drop policy if exists "public_insert_catalog" on public.songs_catalog;
+create policy "public_insert_catalog"
+  on public.songs_catalog for insert
+  with check (true);
+
+drop policy if exists "public_update_catalog" on public.songs_catalog;
+create policy "public_update_catalog"
+  on public.songs_catalog for update
+  using (true)
+  with check (true);
+
+drop policy if exists "public_delete_catalog" on public.songs_catalog;
+create policy "public_delete_catalog"
+  on public.songs_catalog for delete
+  using (true);
+
 drop policy if exists "public_read_bridge" on public.bridge_status;
 create policy "public_read_bridge"
   on public.bridge_status for select
@@ -66,6 +107,24 @@ create policy "public_update_bridge"
   using (true)
   with check (true);
 
--- Enable Realtime broadcasts on both tables
-alter publication supabase_realtime add table public.songs_queue;
-alter publication supabase_realtime add table public.bridge_status;
+-- Enable Realtime broadcasts on queue & bridge status (idempotent check)
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'songs_queue'
+  ) then
+    alter publication supabase_realtime add table public.songs_queue;
+  end if;
+
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'bridge_status'
+  ) then
+    alter publication supabase_realtime add table public.bridge_status;
+  end if;
+end $$;
