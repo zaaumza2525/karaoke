@@ -294,16 +294,19 @@ export async function sendBridgeCommand(command) {
   if (!isConfigured || !command) return;
   const { data } = await supabase
     .from('bridge_status')
-    .select('id')
+    .select('id,pending_command')
     .order('last_seen', { ascending: false })
     .limit(1);
-  const bridgeId = data?.[0]?.id;
-  if (!bridgeId) return;
+  const row = data?.[0];
+  if (!row?.id) return;
+
+  const existing = (row.pending_command || '').trim();
+  const nextCmd = existing ? `${existing},${command}` : command;
 
   await supabase
     .from('bridge_status')
-    .update({ pending_command: command })
-    .eq('id', bridgeId);
+    .update({ pending_command: nextCmd })
+    .eq('id', row.id);
 }
 
 /**

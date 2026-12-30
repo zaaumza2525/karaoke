@@ -48,13 +48,23 @@ elif hasattr(sys.stdout, "reconfigure"):
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
 BRIDGE_ID = os.getenv("BRIDGE_ID", "main-karaoke-pc")
-POLL_INTERVAL = float(os.getenv("POLL_INTERVAL_SECONDS", "2"))
+POLL_INTERVAL = float(os.getenv("POLL_INTERVAL_SECONDS", "1"))
 BRIDGE_MODE = os.getenv("BRIDGE_MODE", "print").strip().lower()
 
 HOTKEY_INPUT_METHOD = os.getenv("HOTKEY_INPUT_METHOD", "type").strip().lower()
 HOTKEY_BEFORE_PASTE = os.getenv("HOTKEY_BEFORE_PASTE", "").strip()
 HOTKEY_AFTER_PASTE = os.getenv("HOTKEY_AFTER_PASTE", "enter").strip()
 HOTKEY_SKIP_SONG = os.getenv("HOTKEY_SKIP_SONG", "end").strip()
+HOTKEY_KEY_UP = os.getenv("HOTKEY_KEY_UP", "shift+up").strip()
+HOTKEY_KEY_DOWN = os.getenv("HOTKEY_KEY_DOWN", "shift+down").strip()
+HOTKEY_KEY_RESET = os.getenv("HOTKEY_KEY_RESET", "shift+home").strip()
+HOTKEY_TEMPO_UP = os.getenv("HOTKEY_TEMPO_UP", "ctrl+up").strip()
+HOTKEY_TEMPO_DOWN = os.getenv("HOTKEY_TEMPO_DOWN", "ctrl+down").strip()
+HOTKEY_VOL_UP = os.getenv("HOTKEY_VOL_UP", "volumeup").strip()
+HOTKEY_VOL_DOWN = os.getenv("HOTKEY_VOL_DOWN", "volumedown").strip()
+HOTKEY_MUTE = os.getenv("HOTKEY_MUTE", "volumemute").strip()
+HOTKEY_PLAY_PAUSE = os.getenv("HOTKEY_PLAY_PAUSE", "space").strip()
+HOTKEY_VOCAL_TOGGLE = os.getenv("HOTKEY_VOCAL_TOGGLE", "ctrl+m").strip()
 HOTKEY_DELAY = float(os.getenv("HOTKEY_DELAY_SECONDS", "0.3"))
 HOTKEY_CHAR_DELAY = float(os.getenv("HOTKEY_CHAR_DELAY_SECONDS", "0.02"))
 CLICK_XY_BEFORE_PASTE = os.getenv("CLICK_XY_BEFORE_PASTE", "").strip()
@@ -583,29 +593,65 @@ def dispatch_hotkey(query: str, requested_by: str) -> None:
     print(f"[HOTKEY:{HOTKEY_INPUT_METHOD}] ส่งเข้าโปรแกรมแล้ว: {query}")
 
 
-def dispatch_skip_hotkey() -> None:
+REMOTE_HOTKEYS = {
+    "skip": lambda: HOTKEY_SKIP_SONG,
+    "key_up": lambda: HOTKEY_KEY_UP,
+    "key_down": lambda: HOTKEY_KEY_DOWN,
+    "key_reset": lambda: HOTKEY_KEY_RESET,
+    "tempo_up": lambda: HOTKEY_TEMPO_UP,
+    "tempo_down": lambda: HOTKEY_TEMPO_DOWN,
+    "vol_up": lambda: HOTKEY_VOL_UP,
+    "vol_down": lambda: HOTKEY_VOL_DOWN,
+    "mute": lambda: HOTKEY_MUTE,
+    "play_pause": lambda: HOTKEY_PLAY_PAUSE,
+    "vocal_toggle": lambda: HOTKEY_VOCAL_TOGGLE,
+}
+
+
+def dispatch_remote_command(cmd: str) -> None:
     if BRIDGE_MODE == "vlc":
-        requests.get(
-            f"{VLC_HTTP_URL}/requests/status.json",
-            params={"command": "pl_next"},
-            auth=("", VLC_HTTP_PASSWORD),
-            timeout=10,
-        ).raise_for_status()
-        print("[SKIP:VLC] ข้ามไปเพลงถัดไปใน VLC แล้ว")
+        vlc_map = {
+            "skip": {"command": "pl_next"},
+            "play_pause": {"command": "pl_pause"},
+            "vol_up": {"command": "volume", "val": "+25"},
+            "vol_down": {"command": "volume", "val": "-25"},
+            "mute": {"command": "volume", "val": "0"},
+        }
+        params = vlc_map.get(cmd)
+        if params:
+            requests.get(
+                f"{VLC_HTTP_URL}/requests/status.json",
+                params=params,
+                auth=("", VLC_HTTP_PASSWORD),
+                timeout=10,
+            ).raise_for_status()
+            print(f"[CMD:VLC] {cmd}")
         return
 
-    if BRIDGE_MODE != "hotkey" or not HOTKEY_SKIP_SONG:
-        print("[SKIP] ข้ามเพลง (โหมดทดสอบ/ไม่ได้ตั้ง HOTKEY_SKIP_SONG)")
+    getter = REMOTE_HOTKEYS.get(cmd)
+    if not getter:
+        print(f"[CMD] ไม่รู้จักคำสั่ง: {cmd}")
+        return
+
+    combo = getter()
+    if BRIDGE_MODE != "hotkey" or not combo:
+        print(f"[CMD] {cmd} (โหมดทดสอบ/ไม่ได้ตั้งคีย์ลัด)")
         return
 
     import pyautogui
 
     pyautogui.FAILSAFE = True
-    if WINDOW_TITLE_CONTAINS:
+    # Volume/Mute keys work system-wide without stealing focus; other keys focus karaoke window first
+    if cmd not in {"vol_up", "vol_down", "mute"} and WINDOW_TITLE_CONTAINS:
         if _focus_window_windows(WINDOW_TITLE_CONTAINS):
-            time.sleep(HOTKEY_DELAY)
-    pyautogui.hotkey(*_parse_hotkey(HOTKEY_SKIP_SONG))
-    print(f"[SKIP] กดปุ่มข้ามเพลง ({HOTKEY_SKIP_SONG}) ในโปรแกรมคาราโอเกะแล้ว")
+            time.sleep(min(HOTKEY_DELAY, 0.18))
+
+    keys = _parse_hotkey(combo)
+    if len(keys) == 1:
+        pyautogui.press(keys[0])
+    else:
+        pyautogui.hotkey(*keys)
+    print(f"[CMD] {cmd} -> กดปุ่ม ({combo})")
 
 
 def dispatch_vlc(query: str, requested_by: str) -> None:
@@ -638,8 +684,8 @@ def handle_pending_commands() -> None:
     rows = resp.json()
     if not rows:
         return
-    cmd = (rows[0].get("pending_command") or "").strip().lower()
-    if not cmd:
+    raw_cmd = (rows[0].get("pending_command") or "").strip().lower()
+    if not raw_cmd:
         return
 
     # Clear command first so it never triggers twice
@@ -651,8 +697,9 @@ def handle_pending_commands() -> None:
         timeout=10,
     ).raise_for_status()
 
-    if cmd == "skip":
-        dispatch_skip_hotkey()
+    for cmd in [c.strip() for c in raw_cmd.split(",") if c.strip()]:
+        dispatch_remote_command(cmd)
+        time.sleep(0.08)
 
 
 def _parse_iso(ts: str | None) -> datetime | None:

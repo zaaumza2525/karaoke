@@ -13,6 +13,9 @@ import {
   ListMusic,
   Lock,
   Mic2,
+  MicOff,
+  Minus,
+  Pause,
   Pencil,
   Play,
   Plus,
@@ -23,8 +26,12 @@ import {
   Send,
   Settings2,
   SkipForward,
+  SlidersHorizontal,
   Trash2,
   Unlock,
+  Volume1,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
   X,
@@ -48,6 +55,7 @@ import {
   playSongNow,
   saveSongLyrics,
   searchCatalog,
+  sendBridgeCommand,
   subscribeBridgeStatus,
   subscribeQueue,
   updateSongStatus,
@@ -140,6 +148,10 @@ export default function App() {
   const [updatingApp, setUpdatingApp] = useState(false);
   const [lyricsModal, setLyricsModal] = useState(null);
   const [lyricsFontSize, setLyricsFontSize] = useState(16);
+  const [showAudioPanel, setShowAudioPanel] = useState(false);
+  const [keyOffset, setKeyOffset] = useState(0);
+  const [tempoOffset, setTempoOffset] = useState(0);
+  const [audioBusy, setAudioBusy] = useState(false);
 
   const openLyrics = async ({ code, title, artist }) => {
     const cleanCode = (code || '').trim();
@@ -552,6 +564,27 @@ export default function App() {
     await loadAll();
   };
 
+  useEffect(() => {
+    setKeyOffset(0);
+    setTempoOffset(0);
+  }, [nowPlaying?.id]);
+
+  const handleAudioCmd = async (cmd) => {
+    setAudioBusy(true);
+    try {
+      await sendBridgeCommand(cmd);
+      if (cmd === 'key_up') setKeyOffset((v) => Math.min(12, v + 1));
+      else if (cmd === 'key_down') setKeyOffset((v) => Math.max(-12, v - 1));
+      else if (cmd === 'key_reset') setKeyOffset(0);
+      else if (cmd === 'tempo_up') setTempoOffset((v) => Math.min(20, v + 1));
+      else if (cmd === 'tempo_down') setTempoOffset((v) => Math.max(-20, v - 1));
+    } catch {
+      setFeedback({ type: 'err', text: 'ส่งคำสั่งเสียงไม่สำเร็จ' });
+    } finally {
+      setTimeout(() => setAudioBusy(false), 180);
+    }
+  };
+
   const renderNowPlayingBar = () => {
     if (!nowPlaying) {
       return (
@@ -566,10 +599,14 @@ export default function App() {
               </div>
             </div>
           </div>
-          <span className={`status-pill ${bridgeOnline ? 'online' : ''}`}>
-            {bridgeOnline ? <Wifi size={12} /> : <WifiOff size={12} />}
-            {bridgeOnline ? 'เชื่อมต่อแล้ว' : 'ออฟไลน์'}
-          </span>
+          <button
+            className={`btn btn-sm ${showAudioPanel ? 'btn-primary' : 'btn-ghost'}`}
+            type="button"
+            onClick={() => setShowAudioPanel((v) => !v)}
+          >
+            <SlidersHorizontal size={13} />
+            เสียง/คีย์
+          </button>
         </section>
       );
     }
@@ -625,6 +662,15 @@ export default function App() {
           )}
 
           <button
+            className={`btn btn-sm ${showAudioPanel ? 'btn-primary' : 'btn-ghost'}`}
+            type="button"
+            onClick={() => setShowAudioPanel((v) => !v)}
+          >
+            <SlidersHorizontal size={14} />
+            เสียง/คีย์
+          </button>
+
+          <button
             className="btn btn-ghost btn-sm"
             type="button"
             onClick={() =>
@@ -648,6 +694,141 @@ export default function App() {
             <SkipForward size={14} />
             {advancing ? 'กำลังข้าม...' : 'ข้ามเพลง'}
           </button>
+        </div>
+      </section>
+    );
+  };
+
+  const renderAudioPanel = () => {
+    if (!showAudioPanel) return null;
+    return (
+      <section className="audio-panel" aria-label="ปรับคีย์และเสียง">
+        <div className="audio-grid">
+          <div className="audio-group">
+            <div className="audio-label">
+              <span>คีย์ร้อง (Key)</span>
+              <span>แตะเลขเพื่อรีเซ็ต</span>
+            </div>
+            <div className="audio-stepper">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('key_down')}
+                aria-label="ลดคีย์"
+              >
+                <Minus size={14} />
+              </button>
+              <button
+                type="button"
+                className="audio-val"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('key_reset')}
+                title="รีเซ็ตคีย์เดิม"
+              >
+                {keyOffset > 0 ? `+${keyOffset}` : keyOffset}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('key_up')}
+                aria-label="เพิ่มคีย์"
+              >
+                <Plus size={14} />
+              </button>
+            </div>
+          </div>
+
+          <div className="audio-group">
+            <div className="audio-label">
+              <span>ความเร็ว (Tempo)</span>
+            </div>
+            <div className="audio-stepper">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('tempo_down')}
+                aria-label="ลดความเร็ว"
+              >
+                <Minus size={14} />
+              </button>
+              <span className="audio-val">
+                {tempoOffset > 0 ? `+${tempoOffset}` : tempoOffset}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('tempo_up')}
+                aria-label="เพิ่มความเร็ว"
+              >
+                <Plus size={14} />
+              </button>
+            </div>
+          </div>
+
+          <div className="audio-group">
+            <div className="audio-label">
+              <span>ระดับเสียงเพลง</span>
+            </div>
+            <div className="audio-stepper">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('vol_down')}
+                aria-label="ลดเสียง"
+              >
+                <Volume1 size={15} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('mute')}
+                aria-label="ปิดหรือเปิดเสียง"
+              >
+                <VolumeX size={15} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('vol_up')}
+                aria-label="เพิ่มเสียง"
+              >
+                <Volume2 size={15} />
+              </button>
+            </div>
+          </div>
+
+          <div className="audio-group">
+            <div className="audio-label">
+              <span>ควบคุมเสียงร้อง / เล่น</span>
+            </div>
+            <div className="audio-btn-pair">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('play_pause')}
+              >
+                <Pause size={13} />
+                พัก/เล่น
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={audioBusy}
+                onClick={() => handleAudioCmd('vocal_toggle')}
+              >
+                <MicOff size={13} />
+                เสียงร้อง
+              </button>
+            </div>
+          </div>
         </div>
       </section>
     );
@@ -999,6 +1180,7 @@ export default function App() {
       )}
 
       {renderNowPlayingBar()}
+      {renderAudioPanel()}
 
       {view === 'guest' ? (
         <main className="grid-guest">
