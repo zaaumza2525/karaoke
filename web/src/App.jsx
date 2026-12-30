@@ -149,7 +149,6 @@ export default function App() {
   const [lyricsModal, setLyricsModal] = useState(null);
   const [lyricsFontSize, setLyricsFontSize] = useState(16);
   const [showAudioPanel, setShowAudioPanel] = useState(false);
-  const [keyOffset, setKeyOffset] = useState(0);
   const [tempoOffset, setTempoOffset] = useState(0);
   const [audioBusy, setAudioBusy] = useState(false);
 
@@ -565,7 +564,6 @@ export default function App() {
   };
 
   useEffect(() => {
-    setKeyOffset(0);
     setTempoOffset(0);
   }, [nowPlaying?.id]);
 
@@ -573,10 +571,7 @@ export default function App() {
     setAudioBusy(true);
     try {
       await sendBridgeCommand(cmd);
-      if (cmd === 'key_up') setKeyOffset((v) => Math.min(12, v + 1));
-      else if (cmd === 'key_down') setKeyOffset((v) => Math.max(-12, v - 1));
-      else if (cmd === 'key_reset') setKeyOffset(0);
-      else if (cmd === 'tempo_up') setTempoOffset((v) => Math.min(20, v + 1));
+      if (cmd === 'tempo_up') setTempoOffset((v) => Math.min(20, v + 1));
       else if (cmd === 'tempo_down') setTempoOffset((v) => Math.max(-20, v - 1));
     } catch {
       setFeedback({ type: 'err', text: 'ส่งคำสั่งเสียงไม่สำเร็จ' });
@@ -605,7 +600,7 @@ export default function App() {
             onClick={() => setShowAudioPanel((v) => !v)}
           >
             <SlidersHorizontal size={13} />
-            เสียง/คีย์
+            เสียง
           </button>
         </section>
       );
@@ -667,7 +662,7 @@ export default function App() {
             onClick={() => setShowAudioPanel((v) => !v)}
           >
             <SlidersHorizontal size={14} />
-            เสียง/คีย์
+            เสียง
           </button>
 
           <button
@@ -702,44 +697,8 @@ export default function App() {
   const renderAudioPanel = () => {
     if (!showAudioPanel) return null;
     return (
-      <section className="audio-panel" aria-label="ปรับคีย์และเสียง">
+      <section className="audio-panel" aria-label="ควบคุมเสียง">
         <div className="audio-grid">
-          <div className="audio-group">
-            <div className="audio-label">
-              <span>คีย์ร้อง (Key)</span>
-              <span>แตะเลขเพื่อรีเซ็ต</span>
-            </div>
-            <div className="audio-stepper">
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                disabled={audioBusy}
-                onClick={() => handleAudioCmd('key_down')}
-                aria-label="ลดคีย์"
-              >
-                <Minus size={14} />
-              </button>
-              <button
-                type="button"
-                className="audio-val"
-                disabled={audioBusy}
-                onClick={() => handleAudioCmd('key_reset')}
-                title="รีเซ็ตคีย์เดิม"
-              >
-                {keyOffset > 0 ? `+${keyOffset}` : keyOffset}
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                disabled={audioBusy}
-                onClick={() => handleAudioCmd('key_up')}
-                aria-label="เพิ่มคีย์"
-              >
-                <Plus size={14} />
-              </button>
-            </div>
-          </div>
-
           <div className="audio-group">
             <div className="audio-label">
               <span>ความเร็ว (Tempo)</span>
