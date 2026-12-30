@@ -316,13 +316,19 @@ def collect_songs(target: Path) -> list[dict]:
     return list(songs_by_code.values())
 
 
+def _sanitize_text(s: str) -> str:
+    # PostgreSQL text columns reject NUL (\x00) bytes -> causes HTTP 400 Bad Request
+    s = s.replace("\x00", "")
+    return "".join(ch for ch in s if ch in ("\n", "\t") or ord(ch) >= 32)
+
+
 def extract_lyrics_from_lyr(path: Path) -> dict | None:
     """Extract song lyrics body (lines 5+) from an NCN .lyr file."""
     try:
         raw = path.read_bytes()
     except OSError:
         return None
-    text = decode_bytes(raw)
+    text = _sanitize_text(decode_bytes(raw))
     raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     # Standard NCN .lyr: line 1=Title, 2=Artist, 3=Key, 4=blank, 5+=Lyrics
     body_lines = raw_lines[4:] if len(raw_lines) > 4 else raw_lines[2:]
@@ -333,7 +339,7 @@ def extract_lyrics_from_lyr(path: Path) -> dict | None:
     while cleaned and not cleaned[-1].strip():
         cleaned.pop()
     lyrics = "\n".join(cleaned).strip()
-    code = path.stem.strip()
+    code = _sanitize_text(path.stem).strip()
     if not code or not lyrics:
         return None
     return {"code": code[:120], "lyrics": lyrics[:12000]}
@@ -404,10 +410,15 @@ def upload_songs(songs: list[dict], batch_size: int = 500) -> None:
         print(f"[UPLOAD SONGS] {done}/{total} เพลง ({done * 100 // total}%)")
 
 
-def upload_lyrics(rows: list[dict], batch_size: int = 200) -> None:
+def upload_lyrics(rows: list[dict], batch_size: int = 200, skip: int = 0) -> None:
     headers = {**HEADERS, "Prefer": "resolution=merge-duplicates,return=minimal"}
     total = len(rows)
-    for i in range(0, total, batch_size):
+    start_idx = max(0, min(skip, total))
+    if start_idx > 0:
+        print(f"[RESUME] ข้าม {start_idx} เพลงแรก เริ่มอัปโหลดต่อจากลำดับที่ {start_idx + 1}")
+
+    skipped_bad = 0
+    for i in range(start_idx, total, batch_size):
         chunk = rows[i : i + batch_size]
         resp = requests.post(
             f"{SUPABASE_URL}/rest/v1/song_lyrics",
@@ -415,9 +426,24 @@ def upload_lyrics(rows: list[dict], batch_size: int = 200) -> None:
             json=chunk,
             timeout=60,
         )
-        resp.raise_for_status()
+        if not resp.ok:
+            # Fallback: upload in tiny sub-batches/items so one bad file doesn't stop everything
+            print(f"[WARN] ชุดที่ {i}-{i + len(chunk)} มีปัญหา ({resp.status_code}) กำลังข้ามเฉพาะไฟล์ที่เสีย...")
+            for item in chunk:
+                r2 = requests.post(
+                    f"{SUPABASE_URL}/rest/v1/song_lyrics",
+                    headers=headers,
+                    json=[item],
+                    timeout=30,
+                )
+                if not r2.ok:
+                    skipped_bad += 1
+                    print(f"  [SKIP BAD] code={item.get('code')} ({r2.status_code})")
         done = min(i + batch_size, total)
         print(f"[UPLOAD LYRICS] {done}/{total} เพลง ({done * 100 // total}%)")
+
+    if skipped_bad:
+        print(f"[INFO] ข้ามไฟล์เนื้อเพลงที่เสียหายทั้งหมด {skipped_bad} ไฟล์")
 
 
 def main() -> None:
@@ -427,6 +453,7 @@ def main() -> None:
     parser.add_argument("--clear", action="store_true", help="ล้างข้อมูลเก่าบน Supabase ก่อนอัปโหลดใหม่")
     parser.add_argument("--with-lyrics", action="store_true", help="อัปโหลดเนื้อเพลงจากไฟล์ .lyr ขึ้นไปด้วย")
     parser.add_argument("--lyrics-only", action="store_true", help="อัปโหลดเฉพาะเนื้อเพลงจากไฟล์ .lyr (ไม่แก้รายชื่อเพลง)")
+    parser.add_argument("--skip", type=int, default=0, help="ข้ามจำนวนเพลงแรกตอนอัปโหลดเนื้อเพลง (สำหรับทำต่อจากที่ค้าง)")
     args = parser.parse_args()
 
     if not args.path:
@@ -469,7 +496,7 @@ def main() -> None:
             if args.clear:
                 clear_lyrics()
             print()
-            upload_lyrics(lyrics_rows)
+            upload_lyrics(lyrics_rows, skip=args.skip)
 
     if args.dry_run:
         print("\n[DRY RUN] จบการทดสอบ (ยังไม่ได้อัปโหลดขึ้น Supabase)")
