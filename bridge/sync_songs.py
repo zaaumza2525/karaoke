@@ -207,6 +207,55 @@ def scan_media_files(root: Path) -> list[dict]:
     return songs
 
 
+def read_lyr_file(path: Path) -> dict | None:
+    """Read NCN karaoke .lyr file (Line 1=Title, Line 2=Artist in cp874)."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    text = decode_bytes(raw)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    code = path.stem.strip()
+    title = lines[0][:200]
+    artist = lines[1][:150] if len(lines) >= 2 else ""
+    if not code or not title:
+        return None
+    return {
+        "code": code[:120],
+        "title": title,
+        "artist": artist,
+        "source": "NCN",
+    }
+
+
+def scan_lyr_files(root: Path) -> list[dict]:
+    """Scan NCN .lyr files in root (or sibling Lyrics folder if pointed at Song/)."""
+    search_roots = [root]
+    # If user pointed at ...\NCN\Song\..., check sibling Lyrics folder automatically
+    for parent in (root, root.parent, root.parent.parent):
+        cand = parent / "Lyrics"
+        if cand.is_dir() and cand not in search_roots:
+            search_roots.append(cand)
+        cand2 = parent / "LYRICS"
+        if cand2.is_dir() and cand2 not in search_roots:
+            search_roots.append(cand2)
+
+    songs = []
+    seen = set()
+    for sr in search_roots:
+        for lyr in list(sr.rglob("*.lyr")) + list(sr.rglob("*.LYR")):
+            key = str(lyr).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            item = read_lyr_file(lyr)
+            if item:
+                songs.append(item)
+    return songs
+
+
 def collect_songs(target: Path) -> list[dict]:
     songs_by_code: dict[str, dict] = {}
 
@@ -224,6 +273,10 @@ def collect_songs(target: Path) -> list[dict]:
         elif suffix in {".csv", ".tsv", ".txt"}:
             print(f"[READ TEXT] {target}")
             add_all(read_text_list(target))
+        elif suffix == ".lyr":
+            item = read_lyr_file(target)
+            if item:
+                add_all([item])
         return list(songs_by_code.values())
 
     # 1. Prefer master DBF song databases (eXtreme / Nick Karaoke)
@@ -241,7 +294,13 @@ def collect_songs(target: Path) -> list[dict]:
     if songs_by_code:
         return list(songs_by_code.values())
 
-    # 2. Try CSV/TXT list files
+    # 2. Try NCN .lyr lyrics files (contains Thai title on line 1, artist on line 2)
+    print(f"[SCAN LYR] กำลังค้นหาไฟล์ .lyr ใน {target} ...")
+    add_all(scan_lyr_files(target))
+    if songs_by_code:
+        return list(songs_by_code.values())
+
+    # 3. Try CSV/TXT list files
     for pattern in ("*.csv", "*.tsv", "*.txt"):
         for txt in sorted(target.rglob(pattern)):
             if any(k in txt.name.lower() for k in ("song", "list", "karaoke")):
@@ -251,7 +310,7 @@ def collect_songs(target: Path) -> list[dict]:
     if songs_by_code:
         return list(songs_by_code.values())
 
-    # 3. Fallback to scanning actual song files
+    # 4. Fallback to scanning actual song files
     print(f"[SCAN FILES] กำลังสแกนไฟล์เพลงใน {target} ...")
     add_all(scan_media_files(target))
     return list(songs_by_code.values())
