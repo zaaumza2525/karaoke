@@ -134,6 +134,72 @@ $$;
 
 grant execute on function public.cleanup_expired_session_24h() to anon, authenticated;
 
+create table if not exists public.song_stats (
+  song_key text primary key,
+  song_code text not null default '',
+  song_title text not null,
+  song_artist text not null default '',
+  play_count integer not null default 1,
+  last_played_at timestamptz not null default now()
+);
+
+create index if not exists idx_song_stats_play_count
+  on public.song_stats (play_count desc, last_played_at desc);
+
+alter table public.song_stats enable row level security;
+
+drop policy if exists "public_read_song_stats" on public.song_stats;
+create policy "public_read_song_stats"
+  on public.song_stats for select
+  using (true);
+
+drop policy if exists "public_insert_song_stats" on public.song_stats;
+create policy "public_insert_song_stats"
+  on public.song_stats for insert
+  with check (true);
+
+drop policy if exists "public_update_song_stats" on public.song_stats;
+create policy "public_update_song_stats"
+  on public.song_stats for update
+  using (true)
+  with check (true);
+
+drop policy if exists "public_delete_song_stats" on public.song_stats;
+create policy "public_delete_song_stats"
+  on public.song_stats for delete
+  using (true);
+
+create or replace function public.record_song_play(
+  p_song_key text,
+  p_song_code text default '',
+  p_song_title text default '',
+  p_song_artist text default ''
+)
+returns void
+language plpgsql
+security definer
+as $$
+declare
+  clean_key text := trim(coalesce(p_song_key, ''));
+  clean_title text := trim(coalesce(p_song_title, ''));
+begin
+  if clean_key = '' or clean_title = '' then
+    return;
+  end if;
+
+  insert into public.song_stats (song_key, song_code, song_title, song_artist, play_count, last_played_at)
+  values (clean_key, trim(coalesce(p_song_code, '')), clean_title, trim(coalesce(p_song_artist, '')), 1, now())
+  on conflict (song_key) do update set
+    play_count = public.song_stats.play_count + 1,
+    song_code = case when trim(coalesce(excluded.song_code, '')) <> '' then excluded.song_code else public.song_stats.song_code end,
+    song_title = case when trim(coalesce(excluded.song_title, '')) <> '' then excluded.song_title else public.song_stats.song_title end,
+    song_artist = case when trim(coalesce(excluded.song_artist, '')) <> '' then excluded.song_artist else public.song_stats.song_artist end,
+    last_played_at = now();
+end;
+$$;
+
+grant execute on function public.record_song_play(text, text, text, text) to anon, authenticated;
+
 -- Enable Row Level Security (single-room public QR access)
 alter table public.songs_queue enable row level security;
 alter table public.songs_catalog enable row level security;

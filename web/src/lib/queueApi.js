@@ -109,7 +109,73 @@ export async function addSong({
     .select()
     .single();
   if (error) throw error;
+
+  // Record popularity stats (best-effort, non-blocking)
+  const statKey = (songCode || cleanQuery).trim().toLowerCase();
+  const statTitle = (songTitle || cleanQuery).trim();
+  supabase
+    .rpc('record_song_play', {
+      p_song_key: statKey,
+      p_song_code: songCode || '',
+      p_song_title: statTitle,
+      p_song_artist: songArtist || '',
+    })
+    .then(() => {})
+    .catch(() => {});
+
   return data;
+}
+
+export async function fetchPopularSongs(limit = 12) {
+  if (!isConfigured) {
+    const counts = new Map();
+    for (const item of readDemoAll()) {
+      const key = (item.song_code || item.query).toLowerCase();
+      const prev = counts.get(key);
+      if (prev) {
+        prev.play_count += 1;
+      } else {
+        counts.set(key, {
+          song_key: key,
+          song_code: item.song_code || '',
+          song_title: item.song_title || item.query,
+          song_artist: item.song_artist || '',
+          play_count: 1,
+          last_played_at: item.created_at,
+        });
+      }
+    }
+    return Array.from(counts.values())
+      .sort((a, b) => b.play_count - a.play_count)
+      .slice(0, limit);
+  }
+
+  const { data, error } = await supabase
+    .from('song_stats')
+    .select('song_key,song_code,song_title,song_artist,play_count,last_played_at')
+    .order('play_count', { ascending: false })
+    .order('last_played_at', { ascending: false })
+    .limit(limit);
+  if (error) return [];
+  return data ?? [];
+}
+
+export async function deleteSongStat(songKey) {
+  if (!isConfigured) return;
+  const { error } = await supabase
+    .from('song_stats')
+    .delete()
+    .eq('song_key', songKey);
+  if (error) throw error;
+}
+
+export async function clearSongStats() {
+  if (!isConfigured) return;
+  const { error } = await supabase
+    .from('song_stats')
+    .delete()
+    .neq('song_key', '__never__');
+  if (error) throw error;
 }
 
 export async function fetchCatalogCount() {

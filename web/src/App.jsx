@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   AlertTriangle,
+  BarChart3,
   Check,
   Clock,
   Database,
   Disc3,
+  Flame,
   History,
   ListMusic,
+  Lock,
   Mic2,
   Play,
   Plus,
@@ -19,6 +22,7 @@ import {
   Settings2,
   SkipForward,
   Trash2,
+  Unlock,
   Wifi,
   WifiOff,
   X,
@@ -28,10 +32,13 @@ import {
   cleanupExpiredSession24h,
   clearHistory,
   clearQueue,
+  clearSongStats,
   deleteSong,
+  deleteSongStat,
   fetchBridgeStatus,
   fetchCatalogCount,
   fetchHistory,
+  fetchPopularSongs,
   fetchQueue,
   finishAndAdvance,
   isConfigured,
@@ -42,17 +49,20 @@ import {
   updateSongStatus,
 } from './lib/queueApi';
 
+/* global __APP_VERSION__ */
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
+const ADMIN_PIN = '1234';
+const ADMIN_SESSION_KEY = 'karaoke_admin_unlocked_v1';
+
 const STATUS_LABEL = {
-  pending: 'รอส่งเข้าโปรแกรม',
-  sent: 'ส่งเข้าโปรแกรมแล้ว',
+  pending: 'รอส่ง',
+  sent: 'อยู่ในคิว',
   playing: 'กำลังเล่น',
   error: 'ส่งไม่สำเร็จ',
 };
 
-function getInitialView() {
-  return window.location.hash === '#/admin' || window.location.pathname === '/admin'
-    ? 'admin'
-    : 'guest';
+function isAdminRoute() {
+  return window.location.hash === '#/admin' || window.location.pathname === '/admin';
 }
 
 function formatTime(iso) {
@@ -83,17 +93,13 @@ function SongQueueDisplay({ item, showTime = false }) {
         {item.song_code ? <span className="code-badge">#{item.song_code}</span> : null}
         {item.duration_sec > 0 ? (
           <span className="dur-badge">
-            <Clock size={11} />
+            <Clock size={10} />
             {formatDuration(item.duration_sec)}
           </span>
         ) : null}
         {item.song_artist ? <span>{item.song_artist}</span> : null}
-        <span>
-          {item.requested_by ? `ขอโดย ${item.requested_by}` : 'ไม่ระบุชื่อ'}
-        </span>
-        {showTime && item.updated_at ? (
-          <span>· เล่นเมื่อ {formatTime(item.updated_at)}</span>
-        ) : null}
+        <span>{item.requested_by ? item.requested_by : 'ไม่ระบุชื่อ'}</span>
+        {showTime && item.updated_at ? <span>· {formatTime(item.updated_at)}</span> : null}
         {item.error_message ? <span>· {item.error_message}</span> : null}
       </div>
     </div>
@@ -101,10 +107,24 @@ function SongQueueDisplay({ item, showTime = false }) {
 }
 
 export default function App() {
-  const [view, setView] = useState(getInitialView);
-  const [listTab, setListTab] = useState('queue'); // 'queue' | 'history'
+  const [adminUnlocked, setAdminUnlocked] = useState(
+    () => sessionStorage.getItem(ADMIN_SESSION_KEY) === '1'
+  );
+  const [view, setView] = useState(() =>
+    isAdminRoute() && sessionStorage.getItem(ADMIN_SESSION_KEY) === '1'
+      ? 'admin'
+      : 'guest'
+  );
+  const [showPinModal, setShowPinModal] = useState(
+    () => isAdminRoute() && sessionStorage.getItem(ADMIN_SESSION_KEY) !== '1'
+  );
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+
+  const [listTab, setListTab] = useState('queue'); // 'queue' | 'history' | 'stats'
   const [queue, setQueue] = useState([]);
   const [history, setHistory] = useState([]);
+  const [popularSongs, setPopularSongs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [requestedBy, setRequestedBy] = useState('');
@@ -113,6 +133,7 @@ export default function App() {
   const [feedback, setFeedback] = useState(null);
   const [bridge, setBridge] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
 
   const [catalogCount, setCatalogCount] = useState(0);
   const [searchResults, setSearchResults] = useState([]);
@@ -121,20 +142,62 @@ export default function App() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const searchSeqRef = useRef(0);
   const searchInputRef = useRef(null);
+  const pinInputRef = useRef(null);
   const autoAdvancedIdRef = useRef(null);
 
-  const switchView = (next) => {
-    setView(next);
-    window.location.hash = next === 'admin' ? '#/admin' : '#/';
+  const openGuest = () => {
+    setView('guest');
+    if (listTab === 'stats') setListTab('queue');
+    window.location.hash = '#/';
+  };
+
+  const requestAdminView = () => {
+    if (adminUnlocked) {
+      setView('admin');
+      window.location.hash = '#/admin';
+      return;
+    }
+    setPinInput('');
+    setPinError('');
+    setShowPinModal(true);
+    setTimeout(() => pinInputRef.current?.focus(), 60);
+  };
+
+  const handleLockAdmin = () => {
+    sessionStorage.removeItem(ADMIN_SESSION_KEY);
+    setAdminUnlocked(false);
+    openGuest();
+  };
+
+  const handlePinSubmit = (e) => {
+    e.preventDefault();
+    if (pinInput.trim() === ADMIN_PIN) {
+      sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
+      setAdminUnlocked(true);
+      setShowPinModal(false);
+      setPinInput('');
+      setPinError('');
+      setView('admin');
+      window.location.hash = '#/admin';
+    } else {
+      setPinError('รหัสผ่านไม่ถูกต้อง');
+      setPinInput('');
+      pinInputRef.current?.focus();
+    }
   };
 
   const loadAll = useCallback(async () => {
     try {
-      const [items, hist] = await Promise.all([fetchQueue(), fetchHistory(50)]);
+      const [items, hist, popular] = await Promise.all([
+        fetchQueue(),
+        fetchHistory(50),
+        fetchPopularSongs(20),
+      ]);
       setQueue(items);
       setHistory(hist);
+      setPopularSongs(popular);
     } catch (err) {
-      setFeedback({ type: 'err', text: err.message || 'โหลดคิวไม่สำเร็จ' });
+      setFeedback({ type: 'err', text: err.message || 'โหลดข้อมูลไม่สำเร็จ' });
     } finally {
       setLoading(false);
     }
@@ -154,6 +217,26 @@ export default function App() {
     setCatalogCount(count);
   }, []);
 
+  // Auto-update when a newer build is deployed on Vercel
+  const checkAppUpdate = useCallback(async () => {
+    if (!import.meta.env.PROD || APP_VERSION === 'dev') return;
+    try {
+      const res = await fetch(`/version.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.version && data.version !== APP_VERSION) {
+        setUpdatingApp(true);
+        if ('caches' in window) {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k)));
+        }
+        setTimeout(() => window.location.reload(), 600);
+      }
+    } catch {
+      // ignore offline errors
+    }
+  }, []);
+
   useEffect(() => {
     cleanupExpiredSession24h()
       .catch(() => false)
@@ -162,19 +245,32 @@ export default function App() {
       });
     loadBridge();
     loadCatalogCount();
+    checkAppUpdate();
+
     const unsubQueue = subscribeQueue(loadAll);
     const unsubBridge = subscribeBridgeStatus(loadBridge);
     const bridgeTimer = setInterval(loadBridge, 15000);
     const clockTimer = setInterval(() => setNowMs(Date.now()), 1000);
+    const updateTimer = setInterval(checkAppUpdate, 60000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkAppUpdate();
+        loadAll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
     return () => {
       unsubQueue();
       unsubBridge();
       clearInterval(bridgeTimer);
       clearInterval(clockTimer);
+      clearInterval(updateTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadAll, loadBridge, loadCatalogCount]);
+  }, [loadAll, loadBridge, loadCatalogCount, checkAppUpdate]);
 
-  // Run search directly (never gated on catalogCount so mobile always shows suggestions)
   const runSearch = useCallback(async (rawTerm) => {
     const term = (rawTerm || '').trim();
     if (!term || !isConfigured) {
@@ -231,7 +327,6 @@ export default function App() {
     return Date.now() - new Date(bridge.last_seen).getTime() < 30000;
   }, [bridge]);
 
-  // Identify Now Playing song and remaining Up Next queue
   const nowPlaying = useMemo(() => {
     const explicit = queue.find((item) => item.status === 'playing');
     if (explicit) return explicit;
@@ -245,84 +340,6 @@ export default function App() {
 
   const nextSong = upNextQueue[0] || null;
 
-  const handleSelectSong = async (song) => {
-    setSubmitting(true);
-    setFeedback(null);
-    try {
-      await addSong({
-        query: song.code,
-        songCode: song.code,
-        songTitle: song.title,
-        songArtist: song.artist || '',
-        requestedBy,
-      });
-      setQuery('');
-      setSearchResults([]);
-      setFeedback({
-        type: 'ok',
-        text: `เพิ่มเพลง "${song.title}" (#${song.code}) เข้าคิวแล้ว!`,
-      });
-      await loadAll();
-    } catch (err) {
-      setFeedback({ type: 'err', text: err.message || 'เพิ่มเพลงไม่สำเร็จ' });
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleRequeueFromHistory = async (item) => {
-    setSubmitting(true);
-    setFeedback(null);
-    try {
-      await addSong({
-        query: item.song_code || item.query,
-        songCode: item.song_code || '',
-        songTitle: item.song_title || '',
-        songArtist: item.song_artist || '',
-        requestedBy: requestedBy || item.requested_by || '',
-      });
-      setFeedback({
-        type: 'ok',
-        text: `ขอเพลง "${item.song_title || item.query}" อีกครั้งแล้ว!`,
-      });
-      setListTab('queue');
-      await loadAll();
-    } catch (err) {
-      setFeedback({ type: 'err', text: err.message || 'ขอเพลงไม่สำเร็จ' });
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  // Explicit manual raw submission only (not triggered by Enter in search box)
-  const handleManualSend = async () => {
-    if (!query.trim()) return;
-    setSubmitting(true);
-    setFeedback(null);
-    try {
-      await addSong({ query, requestedBy });
-      setQuery('');
-      setSearchResults([]);
-      setFeedback({
-        type: 'ok',
-        text: 'เพิ่มเพลงเข้าคิวแล้ว! ระบบจะส่งเข้าโปรแกรมคาราโอเกะให้อัตโนมัติ',
-      });
-      await loadAll();
-    } catch (err) {
-      setFeedback({ type: 'err', text: err.message || 'เพิ่มเพลงไม่สำเร็จ' });
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  // Pressing Enter / mobile Search key triggers search & closes keyboard instead of blindly submitting
-  const handleSearchFormSubmit = (e) => {
-    e.preventDefault();
-    if (!query.trim()) return;
-    runSearch(query);
-    searchInputRef.current?.blur();
-  };
-
   const nowPlayingTiming = useMemo(() => {
     if (!nowPlaying) return null;
     const totalSec = Number(nowPlaying.duration_sec) || 0;
@@ -335,7 +352,6 @@ export default function App() {
     return { totalSec, elapsedSec, remainingSec, pct };
   }, [nowPlaying, nowMs]);
 
-  // Auto-advance safety net when current song reaches its full duration
   useEffect(() => {
     if (!nowPlaying || !nowPlayingTiming || nowPlayingTiming.totalSec <= 0) return;
     if (nowPlayingTiming.elapsedSec < nowPlayingTiming.totalSec) return;
@@ -361,8 +377,81 @@ export default function App() {
     const remainingMs = Math.max(0, earliestMs + 24 * 60 * 60 * 1000 - nowMs);
     const hrs = Math.floor(remainingMs / 3600000);
     const mins = Math.floor((remainingMs % 3600000) / 60000);
-    return `ล้างอัตโนมัติใน ${hrs} ชม. ${mins} นาที`;
+    return `ล้างคิวใน ${hrs} ชม. ${mins} นาที`;
   }, [queue, history, nowMs]);
+
+  const handleSelectSong = async (song) => {
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      await addSong({
+        query: song.code || song.song_code || song.title || song.song_title,
+        songCode: song.code || song.song_code || '',
+        songTitle: song.title || song.song_title || '',
+        songArtist: song.artist || song.song_artist || '',
+        requestedBy,
+      });
+      setQuery('');
+      setSearchResults([]);
+      setFeedback({
+        type: 'ok',
+        text: `เพิ่ม "${song.title || song.song_title}" เข้าคิวแล้ว`,
+      });
+      await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err.message || 'เพิ่มเพลงไม่สำเร็จ' });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRequeueFromHistory = async (item) => {
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      await addSong({
+        query: item.song_code || item.query,
+        songCode: item.song_code || '',
+        songTitle: item.song_title || '',
+        songArtist: item.song_artist || '',
+        requestedBy: requestedBy || item.requested_by || '',
+      });
+      setFeedback({
+        type: 'ok',
+        text: `เพิ่ม "${item.song_title || item.query}" เข้าคิวแล้ว`,
+      });
+      setListTab('queue');
+      await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err.message || 'เพิ่มเพลงไม่สำเร็จ' });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleManualSend = async () => {
+    if (!query.trim()) return;
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      await addSong({ query, requestedBy });
+      setQuery('');
+      setSearchResults([]);
+      setFeedback({ type: 'ok', text: 'เพิ่มเข้าคิวแล้ว' });
+      await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'err', text: err.message || 'เพิ่มเพลงไม่สำเร็จ' });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSearchFormSubmit = (e) => {
+    e.preventDefault();
+    if (!query.trim()) return;
+    runSearch(query);
+    searchInputRef.current?.blur();
+  };
 
   const handleFinishCurrent = async () => {
     if (!nowPlaying || advancing) return;
@@ -371,7 +460,7 @@ export default function App() {
       await finishAndAdvance(nowPlaying.id, { triggerBridgeSkip: true });
       await loadAll();
     } catch (err) {
-      setFeedback({ type: 'err', text: err.message || 'เลื่อนเพลงถัดไปไม่สำเร็จ' });
+      setFeedback({ type: 'err', text: err.message || 'ข้ามเพลงไม่สำเร็จ' });
     } finally {
       setAdvancing(false);
     }
@@ -383,55 +472,58 @@ export default function App() {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      // ignore clipboard errors
+      // ignore
     }
   };
 
   const handleClearQueue = async () => {
-    if (!window.confirm('ต้องการล้างคิวที่รออยู่ทั้งหมดใช่ไหม?')) return;
+    if (!window.confirm('ล้างคิวที่รออยู่ทั้งหมด?')) return;
     await clearQueue();
     await loadAll();
   };
 
   const handleClearHistory = async () => {
-    if (!window.confirm('ต้องการล้างประวัติเพลงที่เล่นแล้วทั้งหมดใช่ไหม?')) return;
+    if (!window.confirm('ล้างประวัติเพลงที่เล่นแล้วทั้งหมด?')) return;
     await clearHistory();
+    await loadAll();
+  };
+
+  const handleClearStats = async () => {
+    if (!window.confirm('ล้างสถิติเพลงที่ขอกันบ่อยทั้งหมด?')) return;
+    await clearSongStats();
     await loadAll();
   };
 
   const renderNowPlayingBar = () => {
     if (!nowPlaying) {
       return (
-        <section className="now-playing-card idle" aria-label="กำลังเล่นตอนนี้">
+        <section className="now-playing-card idle" aria-label="กำลังเล่น">
           <div className="now-playing-left">
             <div className="now-playing-disc">
-              <Disc3 size={18} />
+              <Disc3 size={16} />
             </div>
             <div className="now-playing-body">
-              <div className="now-playing-title" style={{ fontSize: '0.92rem', color: 'var(--text-muted)' }}>
-                ยังไม่มีเพลงกำลังเล่น — ค้นหาและเลือกเพลงด้านล่างเพื่อเริ่มร้องได้เลย
+              <div className="now-playing-title" style={{ fontSize: '0.88rem', color: 'var(--text-muted)' }}>
+                ยังไม่มีเพลงกำลังเล่น
               </div>
             </div>
           </div>
-          <span className={`bridge-pill ${bridgeOnline ? 'bridge-online' : 'bridge-offline'}`}>
-            {bridgeOnline ? <Wifi size={13} /> : <WifiOff size={13} />}
-            {bridgeOnline ? 'โปรแกรมพร้อมรับเพลง' : 'รอเชื่อมต่อตัวกลาง'}
+          <span className={`status-pill ${bridgeOnline ? 'online' : ''}`}>
+            {bridgeOnline ? <Wifi size={12} /> : <WifiOff size={12} />}
+            {bridgeOnline ? 'เชื่อมต่อแล้ว' : 'ออฟไลน์'}
           </span>
         </section>
       );
     }
 
     return (
-      <section className="now-playing-card" aria-label="กำลังเล่นตอนนี้">
+      <section className="now-playing-card" aria-label="กำลังเล่น">
         <div className="now-playing-left">
           <div className="now-playing-disc">
-            <Disc3 size={22} />
+            <Disc3 size={20} />
           </div>
           <div className="now-playing-body">
-            <div className="now-playing-kicker">
-              <span className="pulse-dot" />
-              กำลังเล่นตอนนี้
-            </div>
+            <div className="now-playing-kicker">กำลังเล่น</div>
             <div className="now-playing-title">
               {nowPlaying.song_title || nowPlaying.query}
             </div>
@@ -440,11 +532,7 @@ export default function App() {
                 <span className="code-badge">#{nowPlaying.song_code}</span>
               ) : null}
               {nowPlaying.song_artist ? <span>{nowPlaying.song_artist}</span> : null}
-              <span>
-                {nowPlaying.requested_by
-                  ? `ขอโดย ${nowPlaying.requested_by}`
-                  : 'ไม่ระบุชื่อ'}
-              </span>
+              <span>{nowPlaying.requested_by || 'ไม่ระบุชื่อ'}</span>
             </div>
 
             {nowPlayingTiming && nowPlayingTiming.totalSec > 0 ? (
@@ -483,10 +571,9 @@ export default function App() {
             type="button"
             onClick={handleFinishCurrent}
             disabled={advancing}
-            title="ข้ามเพลงนี้ในโปรแกรมทันที แล้วเลื่อนเพลงถัดไปขึ้นมาเล่น"
           >
             <SkipForward size={14} />
-            {advancing ? 'กำลังข้าม...' : 'ข้ามเพลง → ถัดไป'}
+            {advancing ? 'กำลังข้าม...' : 'ข้ามเพลง'}
           </button>
         </div>
       </section>
@@ -504,8 +591,8 @@ export default function App() {
             className={`sub-tab ${listTab === 'queue' ? 'active' : ''}`}
             onClick={() => setListTab('queue')}
           >
-            <ListMusic size={14} />
-            คิวรอเล่น ({upNextQueue.length})
+            <ListMusic size={13} />
+            คิว ({upNextQueue.length})
           </button>
           <button
             type="button"
@@ -514,9 +601,21 @@ export default function App() {
             className={`sub-tab ${listTab === 'history' ? 'active' : ''}`}
             onClick={() => setListTab('history')}
           >
-            <History size={14} />
+            <History size={13} />
             ประวัติ ({history.length})
           </button>
+          {isAdmin && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={listTab === 'stats'}
+              className={`sub-tab ${listTab === 'stats' ? 'active' : ''}`}
+              onClick={() => setListTab('stats')}
+            >
+              <BarChart3 size={13} />
+              เพลงฮิต ({popularSongs.length})
+            </button>
+          )}
         </div>
 
         <div className="actions-row">
@@ -527,9 +626,9 @@ export default function App() {
               loadAll();
               loadCatalogCount();
             }}
+            aria-label="รีเฟรช"
           >
             <RefreshCw size={13} />
-            รีเฟรช
           </button>
           {isAdmin && listTab === 'queue' && (
             <button
@@ -553,18 +652,25 @@ export default function App() {
               ล้างประวัติ
             </button>
           )}
+          {isAdmin && listTab === 'stats' && (
+            <button
+              className="btn btn-danger btn-sm"
+              type="button"
+              onClick={handleClearStats}
+              disabled={popularSongs.length === 0}
+            >
+              <Trash2 size={13} />
+              ล้างสถิติ
+            </button>
+          )}
         </div>
       </div>
 
       {listTab === 'queue' ? (
         loading ? (
-          <div className="empty-state">กำลังโหลดคิว...</div>
+          <div className="empty-state">กำลังโหลด...</div>
         ) : upNextQueue.length === 0 ? (
-          <div className="empty-state">
-            {nowPlaying
-              ? 'ยังไม่มีคิวถัดไป — เลือกเพลงเพิ่มได้เลย!'
-              : 'ยังไม่มีเพลงในคิว — ค้นหาและเลือกเพลงเพื่อเริ่มร้องเลย!'}
-          </div>
+          <div className="empty-state">ไม่มีคิวรอเล่น</div>
         ) : (
           <ul className="queue-list">
             {upNextQueue.map((item, idx) => (
@@ -577,7 +683,6 @@ export default function App() {
                 {isAdmin ? (
                   <div className="actions-row">
                     <span className={`badge badge-${item.status}`}>
-                      <span className="dot" />
                       {STATUS_LABEL[item.status] || item.status}
                     </span>
 
@@ -585,7 +690,7 @@ export default function App() {
                       <button
                         className="btn btn-ghost btn-sm"
                         type="button"
-                        title="ส่งเข้าโปรแกรมอีกครั้ง"
+                        title="ส่งซ้ำ"
                         onClick={async () => {
                           await updateSongStatus(item.id, 'pending');
                           await loadAll();
@@ -598,7 +703,7 @@ export default function App() {
                     <button
                       className="btn btn-ghost btn-sm"
                       type="button"
-                      title="ตั้งเป็นกำลังเล่นตอนนี้"
+                      title="ตั้งเป็นกำลังเล่น"
                       onClick={async () => {
                         await playSongNow(item.id);
                         await loadAll();
@@ -610,7 +715,7 @@ export default function App() {
                     <button
                       className="btn btn-ghost btn-sm"
                       type="button"
-                      title="ย้ายไปประวัติ (เล่นจบแล้ว)"
+                      title="ย้ายไปประวัติ"
                       onClick={async () => {
                         await updateSongStatus(item.id, 'done');
                         await loadAll();
@@ -622,7 +727,7 @@ export default function App() {
                     <button
                       className="btn btn-danger btn-sm"
                       type="button"
-                      title="ลบเพลง"
+                      title="ลบ"
                       onClick={async () => {
                         await deleteSong(item.id);
                         await loadAll();
@@ -633,7 +738,6 @@ export default function App() {
                   </div>
                 ) : (
                   <span className={`badge badge-${item.status}`}>
-                    <span className="dot" />
                     {STATUS_LABEL[item.status] || item.status}
                   </span>
                 )}
@@ -641,43 +745,88 @@ export default function App() {
             ))}
           </ul>
         )
-      ) : history.length === 0 ? (
-        <div className="empty-state">ยังไม่มีประวัติเพลงที่เล่นแล้ว</div>
+      ) : listTab === 'history' ? (
+        history.length === 0 ? (
+          <div className="empty-state">ยังไม่มีประวัติ</div>
+        ) : (
+          <ul className="queue-list">
+            {history.map((item) => (
+              <li key={item.id} className="queue-item">
+                <div className="queue-item-main">
+                  <span className="queue-num">
+                    <Clock size={12} />
+                  </span>
+                  <SongQueueDisplay item={item} showTime />
+                </div>
+
+                <div className="actions-row">
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => handleRequeueFromHistory(item)}
+                  >
+                    <Plus size={13} />
+                    ขออีก
+                  </button>
+                  {isAdmin && (
+                    <button
+                      className="btn btn-danger btn-sm"
+                      type="button"
+                      onClick={async () => {
+                        await deleteSong(item.id);
+                        await loadAll();
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )
+      ) : popularSongs.length === 0 ? (
+        <div className="empty-state">ยังไม่มีสถิติเพลงที่ขอกันบ่อย</div>
       ) : (
         <ul className="queue-list">
-          {history.map((item) => (
-            <li key={item.id} className="queue-item">
+          {popularSongs.map((stat, idx) => (
+            <li key={stat.song_key} className="queue-item">
               <div className="queue-item-main">
-                <span className="queue-num history-num">
-                  <Clock size={13} />
-                </span>
-                <SongQueueDisplay item={item} showTime />
+                <span className="queue-num">{idx + 1}</span>
+                <div className="queue-info">
+                  <div className="queue-query">{stat.song_title}</div>
+                  <div className="queue-meta">
+                    {stat.song_code ? (
+                      <span className="code-badge">#{stat.song_code}</span>
+                    ) : null}
+                    {stat.song_artist ? <span>{stat.song_artist}</span> : null}
+                  </div>
+                </div>
               </div>
 
               <div className="actions-row">
+                <span className="count-badge">{stat.play_count} ครั้ง</span>
                 <button
                   className="btn btn-ghost btn-sm"
                   type="button"
                   disabled={submitting}
-                  onClick={() => handleRequeueFromHistory(item)}
-                  title="ขอเพลงนี้เข้าคิวอีกครั้ง"
+                  onClick={() => handleSelectSong(stat)}
                 >
                   <Plus size={13} />
-                  ร้องอีกครั้ง
+                  เพิ่ม
                 </button>
-                {isAdmin && (
-                  <button
-                    className="btn btn-danger btn-sm"
-                    type="button"
-                    title="ลบออกจากประวัติ"
-                    onClick={async () => {
-                      await deleteSong(item.id);
-                      await loadAll();
-                    }}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                )}
+                <button
+                  className="btn btn-danger btn-sm"
+                  type="button"
+                  title="ลบออกจากสถิติ"
+                  onClick={async () => {
+                    await deleteSongStat(stat.song_key);
+                    await loadAll();
+                  }}
+                >
+                  <Trash2 size={13} />
+                </button>
               </div>
             </li>
           ))}
@@ -690,44 +839,43 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-icon">
-            <Mic2 size={18} />
+          <div className="brand-mark">
+            <Mic2 size={17} />
           </div>
-          <div>
-            <h1>Karaoke Queue</h1>
-            <p>สแกน QR ขอเพลง · ห้องเดียว · ส่งเข้าโปรแกรมแยกอัตโนมัติ</p>
-          </div>
+          <h1>คาราโอเกะ</h1>
         </div>
 
-        <div className="topbar-right">
-          <nav className="nav-tabs" aria-label="สลับหน้าจอ">
-            <button
-              className={`nav-tab ${view === 'guest' ? 'active' : ''}`}
-              onClick={() => switchView('guest')}
-              type="button"
-            >
-              <Send size={14} />
-              ขอเพลง
-            </button>
-            <button
-              className={`nav-tab ${view === 'admin' ? 'active' : ''}`}
-              onClick={() => switchView('admin')}
-              type="button"
-            >
-              <Settings2 size={14} />
-              แอดมิน / QR
-            </button>
-          </nav>
-        </div>
+        <nav className="nav-tabs" aria-label="เมนูหลัก">
+          <button
+            className={`nav-tab ${view === 'guest' ? 'active' : ''}`}
+            onClick={openGuest}
+            type="button"
+          >
+            <Send size={13} />
+            ขอเพลง
+          </button>
+          <button
+            className={`nav-tab ${view === 'admin' ? 'active' : ''}`}
+            onClick={requestAdminView}
+            type="button"
+          >
+            {adminUnlocked ? <Settings2 size={13} /> : <Lock size={13} />}
+            จัดการ
+          </button>
+        </nav>
       </header>
+
+      {updatingApp && (
+        <div className="update-banner">
+          <RefreshCw size={14} />
+          พบเวอร์ชันใหม่ กำลังอัปเดตหน้าเว็บ...
+        </div>
+      )}
 
       {!isConfigured && (
         <div className="demo-banner">
-          <AlertTriangle size={16} style={{ flexShrink: 0 }} />
-          <span>
-            กำลังทำงานใน <strong>Demo Mode</strong> (ยังไม่ได้ใส่ค่า Supabase ใน{' '}
-            <code>web/.env</code>)
-          </span>
+          <AlertTriangle size={15} />
+          <span>Demo Mode (ยังไม่ได้ตั้งค่า Supabase ใน web/.env)</span>
         </div>
       )}
 
@@ -738,23 +886,21 @@ export default function App() {
           <section className="card">
             <div className="card-header">
               <h2 className="card-title">
-                <Search size={17} />
-                ค้นหาและเลือกเพลงเข้าคิว
+                <Search size={16} />
+                ค้นหาเพลง
               </h2>
-              <span className="catalog-meta">
-                <Database size={12} />
-                {catalogCount > 0
-                  ? `${catalogCount.toLocaleString()} เพลง`
-                  : 'คลังเพลงออนไลน์'}
-              </span>
+              {catalogCount > 0 && (
+                <span className="catalog-meta">
+                  <Database size={12} />
+                  {catalogCount.toLocaleString()} เพลง
+                </span>
+              )}
             </div>
 
             <form className="form" onSubmit={handleSearchFormSubmit}>
               <div className="field-row">
                 <div className="field">
-                  <label htmlFor="song-query">
-                    ชื่อเพลง / เว้นวรรคตามด้วยศิลปิน / รหัสเพลง
-                  </label>
+                  <label htmlFor="song-query">ชื่อเพลง / ศิลปิน / รหัส</label>
                   <div className="input-wrap">
                     <input
                       ref={searchInputRef}
@@ -773,7 +919,7 @@ export default function App() {
                       <button
                         type="button"
                         className="input-clear"
-                        aria-label="ล้างคำค้นหา"
+                        aria-label="ล้าง"
                         onClick={() => {
                           setQuery('');
                           setSearchResults([]);
@@ -787,12 +933,12 @@ export default function App() {
                 </div>
 
                 <div className="field">
-                  <label htmlFor="requested-by">ชื่อคนขอ (ไม่บังคับ)</label>
+                  <label htmlFor="requested-by">ชื่อผู้ขอ</label>
                   <input
                     id="requested-by"
                     className="input"
                     type="text"
-                    placeholder="เช่น บีม"
+                    placeholder="ไม่ระบุก็ได้"
                     value={requestedBy}
                     onChange={(e) => setRequestedBy(e.target.value)}
                     maxLength={40}
@@ -803,13 +949,11 @@ export default function App() {
               {query.trim() && (
                 <div className="search-results">
                   {searching ? (
-                    <div className="search-status">กำลังค้นหาเพลง...</div>
+                    <div className="search-status">กำลังค้นหา...</div>
                   ) : searchError ? (
                     <div className="search-status">{searchError}</div>
                   ) : searchResults.length === 0 ? (
-                    <div className="search-status">
-                      ไม่พบเพลงที่ตรงกับ &ldquo;{query.trim()}&rdquo; ในคลังเพลง
-                    </div>
+                    <div className="search-status">ไม่พบเพลง &ldquo;{query.trim()}&rdquo;</div>
                   ) : (
                     <ul className="search-list">
                       {searchResults.map((song) => (
@@ -823,7 +967,6 @@ export default function App() {
                             <div className="search-item-sub">
                               <span className="code-badge">#{song.code}</span>
                               {song.artist ? <span>{song.artist}</span> : null}
-                              {song.source ? <span>· {song.source}</span> : null}
                             </div>
                           </div>
                           <button
@@ -853,13 +996,56 @@ export default function App() {
                   onClick={handleManualSend}
                 >
                   <Send size={13} />
-                  ส่ง &ldquo;{query.trim()}&rdquo; เองโดยไม่เลือกจากลิสต์
+                  ส่ง &ldquo;{query.trim()}&rdquo; โดยตรง
                 </button>
               )}
             </form>
 
             {feedback && (
               <div className={`toast ${feedback.type}`}>{feedback.text}</div>
+            )}
+
+            {!query.trim() && popularSongs.length > 0 && (
+              <div className="popular-section">
+                <div className="popular-header">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <Flame size={14} style={{ color: 'var(--accent)' }} />
+                    เพลงแนะนำ (ขอกันบ่อย)
+                  </span>
+                </div>
+                <ul className="popular-list">
+                  {popularSongs.slice(0, 6).map((song) => (
+                    <li
+                      key={song.song_key}
+                      className="popular-item"
+                      onClick={() => !submitting && handleSelectSong(song)}
+                    >
+                      <div className="search-item-info">
+                        <div className="search-item-title">{song.song_title}</div>
+                        <div className="search-item-sub">
+                          {song.song_code ? (
+                            <span className="code-badge">#{song.song_code}</span>
+                          ) : null}
+                          {song.song_artist ? <span>{song.song_artist}</span> : null}
+                          <span className="count-badge">{song.play_count} ครั้ง</span>
+                        </div>
+                      </div>
+                      <button
+                        className="btn btn-primary btn-sm"
+                        type="button"
+                        disabled={submitting}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSelectSong(song);
+                        }}
+                      >
+                        <Plus size={14} />
+                        เลือก
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </section>
 
@@ -869,11 +1055,11 @@ export default function App() {
         <main className="grid-admin">
           <aside className="card qr-box">
             <h2 className="card-title">
-              <QrCode size={17} />
-              QR สำหรับสแกนขอเพลง
+              <QrCode size={16} />
+              QR ขอเพลง
             </h2>
             <div className="qr-frame">
-              <QRCodeSVG value={guestUrl} size={185} level="M" />
+              <QRCodeSVG value={guestUrl} size={180} level="M" />
             </div>
             <div className="qr-url">{guestUrl}</div>
             <button
@@ -882,35 +1068,98 @@ export default function App() {
               onClick={handleCopyUrl}
             >
               {copied ? <Check size={14} /> : <QrCode size={14} />}
-              {copied ? 'คัดลอกลิงก์แล้ว' : 'คัดลอกลิงก์หน้าขอเพลง'}
+              {copied ? 'คัดลอกแล้ว' : 'คัดลอกลิงก์'}
             </button>
 
-            <div
-              className={`bridge-pill ${
-                bridgeOnline ? 'bridge-online' : 'bridge-offline'
-              }`}
-            >
-              {bridgeOnline ? <Wifi size={13} /> : <WifiOff size={13} />}
-              {bridgeOnline
-                ? `Bridge ออนไลน์ (${bridge.mode})`
-                : 'Bridge ออฟไลน์'}
+            <div className={`status-pill ${bridgeOnline ? 'online' : ''}`}>
+              {bridgeOnline ? <Wifi size={12} /> : <WifiOff size={12} />}
+              {bridgeOnline ? `Bridge ออนไลน์ (${bridge.mode})` : 'Bridge ออฟไลน์'}
             </div>
 
-            <div className="bridge-pill bridge-offline">
-              <Database size={13} />
-              คลังเพลง: {catalogCount.toLocaleString()} เพลง
+            <div className="status-pill">
+              <Database size={12} />
+              คลังเพลง {catalogCount.toLocaleString()} เพลง
             </div>
 
             {sessionResetLabel ? (
-              <div className="bridge-pill bridge-offline">
-                <Clock size={13} />
+              <div className="status-pill">
+                <Clock size={12} />
                 {sessionResetLabel}
               </div>
             ) : null}
+
+            <button
+              className="btn btn-ghost btn-sm"
+              type="button"
+              onClick={handleLockAdmin}
+            >
+              <Unlock size={13} />
+              ล็อกหน้าจัดการ
+            </button>
           </aside>
 
           {renderQueueAndHistoryCard(true)}
         </main>
+      )}
+
+      {showPinModal && (
+        <div
+          className="pin-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="รหัสผ่านผู้ดูแล"
+          onClick={() => {
+            setShowPinModal(false);
+            if (isAdminRoute()) openGuest();
+          }}
+        >
+          <form
+            className="pin-modal"
+            onSubmit={handlePinSubmit}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3>
+              <Lock size={16} />
+              ใส่รหัสผ่านหน้าจัดการ
+            </h3>
+            <p>กรอกรหัสผ่าน 4 หลักเพื่อเข้าใช้งานหน้าแอดมิน</p>
+            <input
+              ref={pinInputRef}
+              className="input pin-input"
+              type="password"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              maxLength={4}
+              placeholder="••••"
+              value={pinInput}
+              onChange={(e) => {
+                setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                setPinError('');
+              }}
+              autoFocus
+            />
+            {pinError && <div className="toast err" style={{ marginTop: 0 }}>{pinError}</div>}
+            <div className="pin-actions">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setShowPinModal(false);
+                  if (isAdminRoute()) openGuest();
+                }}
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={pinInput.length < 4}
+              >
+                เข้าสู่ระบบ
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );
