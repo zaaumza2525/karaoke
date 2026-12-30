@@ -125,12 +125,22 @@ if sys.platform == "win32":
 
     def _focus_window_windows(title_substring: str) -> bool:
         user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
         target = title_substring.lower()
+        browser_markers = (
+            "google chrome",
+            "microsoft\u200b edge",
+            "microsoft edge",
+            "mozilla firefox",
+            "brave",
+            "opera",
+        )
         found_hwnd = None
+        found_title = ""
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def enum_cb(hwnd, _lparam):
-            nonlocal found_hwnd
+            nonlocal found_hwnd, found_title
             if not user32.IsWindowVisible(hwnd):
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
@@ -138,8 +148,13 @@ if sys.platform == "win32":
                 return True
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
-            if target in buf.value.lower():
+            title = buf.value
+            lower = title.lower()
+            if any(b in lower for b in browser_markers):
+                return True
+            if target in lower:
                 found_hwnd = hwnd
+                found_title = title
                 return False
             return True
 
@@ -149,7 +164,26 @@ if sys.platform == "win32":
 
         if user32.IsIconic(found_hwnd):
             user32.ShowWindow(found_hwnd, SW_RESTORE)
+
+        fg_hwnd = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        target_tid = user32.GetWindowThreadProcessId(found_hwnd, None)
+
+        if fg_tid and fg_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, True)
+        if target_tid and target_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, target_tid, True)
+
+        user32.BringWindowToTop(found_hwnd)
         user32.SetForegroundWindow(found_hwnd)
+
+        if target_tid and target_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, target_tid, False)
+        if fg_tid and fg_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+        print(f"[FOCUS] สลับไปหน้าต่าง: {found_title}")
         return True
 else:
     def _send_unicode_text_windows(text: str, char_delay: float = 0.02) -> None:
