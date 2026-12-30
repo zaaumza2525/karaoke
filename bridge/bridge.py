@@ -185,6 +185,30 @@ if sys.platform == "win32":
 
         print(f"[FOCUS] สลับไปหน้าต่าง: {found_title}")
         return True
+
+    def _ensure_thai_keyboard_layout_windows() -> None:
+        user32 = ctypes.windll.user32
+        WM_INPUTLANGCHANGEREQUEST = 0x0050
+        KLF_ACTIVATE = 0x00000001
+
+        user32.LoadKeyboardLayoutW.argtypes = [wintypes.LPCWSTR, wintypes.UINT]
+        user32.LoadKeyboardLayoutW.restype = wintypes.HANDLE
+        user32.PostMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.PostMessageW.restype = wintypes.BOOL
+
+        hkl_thai = user32.LoadKeyboardLayoutW("0000041E", KLF_ACTIVATE)
+        if not hkl_thai:
+            return
+
+        hwnd = user32.GetForegroundWindow()
+        if hwnd:
+            user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl_thai)
+            time.sleep(0.12)
 else:
     def _send_unicode_text_windows(text: str, char_delay: float = 0.02) -> None:
         import pyautogui
@@ -192,6 +216,9 @@ else:
 
     def _focus_window_windows(title_substring: str) -> bool:
         return False
+
+    def _ensure_thai_keyboard_layout_windows() -> None:
+        return None
 
 
 def validate_config() -> None:
@@ -291,6 +318,9 @@ def dispatch_hotkey(query: str, requested_by: str) -> None:
         time.sleep(HOTKEY_DELAY)
 
     if HOTKEY_INPUT_METHOD == "type":
+        # ถ้ามีภาษาไทย ให้สลับคีย์บอร์ดหน้าต่างปลายทางเป็นไทย (0x041E) เพื่อกันกลายเป็น ??????
+        if any("\u0e00" <= ch <= "\u0e7f" for ch in query):
+            _ensure_thai_keyboard_layout_windows()
         # พิมพ์ทีละตัวอักษรแบบ Unicode SendInput (เหมาะกับ eXtreme / Nick Karaoke ที่ไม่รับ Ctrl+V)
         _send_unicode_text_windows(query, HOTKEY_CHAR_DELAY)
     else:
