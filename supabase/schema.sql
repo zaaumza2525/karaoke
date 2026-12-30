@@ -200,6 +200,35 @@ $$;
 
 grant execute on function public.record_song_play(text, text, text, text) to anon, authenticated;
 
+create table if not exists public.song_lyrics (
+  code text primary key,
+  lyrics text not null,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.song_lyrics enable row level security;
+
+drop policy if exists "public_read_song_lyrics" on public.song_lyrics;
+create policy "public_read_song_lyrics"
+  on public.song_lyrics for select
+  using (true);
+
+drop policy if exists "public_insert_song_lyrics" on public.song_lyrics;
+create policy "public_insert_song_lyrics"
+  on public.song_lyrics for insert
+  with check (true);
+
+drop policy if exists "public_update_song_lyrics" on public.song_lyrics;
+create policy "public_update_song_lyrics"
+  on public.song_lyrics for update
+  using (true)
+  with check (true);
+
+drop policy if exists "public_delete_song_lyrics" on public.song_lyrics;
+create policy "public_delete_song_lyrics"
+  on public.song_lyrics for delete
+  using (true);
+
 -- Enable Row Level Security (single-room public QR access)
 alter table public.songs_queue enable row level security;
 alter table public.songs_catalog enable row level security;

@@ -316,6 +316,56 @@ def collect_songs(target: Path) -> list[dict]:
     return list(songs_by_code.values())
 
 
+def extract_lyrics_from_lyr(path: Path) -> dict | None:
+    """Extract song lyrics body (lines 5+) from an NCN .lyr file."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    text = decode_bytes(raw)
+    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # Standard NCN .lyr: line 1=Title, 2=Artist, 3=Key, 4=blank, 5+=Lyrics
+    body_lines = raw_lines[4:] if len(raw_lines) > 4 else raw_lines[2:]
+    cleaned = [ln.rstrip() for ln in body_lines]
+    # Trim leading/trailing empty lines
+    while cleaned and not cleaned[0].strip():
+        cleaned.pop(0)
+    while cleaned and not cleaned[-1].strip():
+        cleaned.pop()
+    lyrics = "\n".join(cleaned).strip()
+    code = path.stem.strip()
+    if not code or not lyrics:
+        return None
+    return {"code": code[:120], "lyrics": lyrics[:12000]}
+
+
+def collect_lyrics(target: Path) -> list[dict]:
+    """Scan all NCN .lyr files to collect full lyrics by song code."""
+    if target.is_file():
+        item = extract_lyrics_from_lyr(target)
+        return [item] if item else []
+
+    search_roots = [target]
+    for parent in (target, target.parent, target.parent.parent):
+        for name in ("Lyrics", "LYRICS"):
+            cand = parent / name
+            if cand.is_dir() and cand not in search_roots:
+                search_roots.append(cand)
+
+    by_code: dict[str, dict] = {}
+    seen = set()
+    for sr in search_roots:
+        for lyr in list(sr.rglob("*.lyr")) + list(sr.rglob("*.LYR")):
+            key = str(lyr).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            item = extract_lyrics_from_lyr(lyr)
+            if item and item["code"] not in by_code:
+                by_code[item["code"]] = item
+    return list(by_code.values())
+
+
 def clear_catalog() -> None:
     resp = requests.delete(
         f"{SUPABASE_URL}/rest/v1/songs_catalog",
@@ -325,6 +375,17 @@ def clear_catalog() -> None:
     )
     resp.raise_for_status()
     print("[CLEAR] ล้างรายชื่อเพลงเก่าเรียบร้อยแล้ว")
+
+
+def clear_lyrics() -> None:
+    resp = requests.delete(
+        f"{SUPABASE_URL}/rest/v1/song_lyrics",
+        headers=HEADERS,
+        params={"code": "neq.__never__"},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    print("[CLEAR] ล้างเนื้อเพลงเก่าเรียบร้อยแล้ว")
 
 
 def upload_songs(songs: list[dict], batch_size: int = 500) -> None:
@@ -340,14 +401,32 @@ def upload_songs(songs: list[dict], batch_size: int = 500) -> None:
         )
         resp.raise_for_status()
         done = min(i + batch_size, total)
-        print(f"[UPLOAD] {done}/{total} เพลง ({done * 100 // total}%)")
+        print(f"[UPLOAD SONGS] {done}/{total} เพลง ({done * 100 // total}%)")
+
+
+def upload_lyrics(rows: list[dict], batch_size: int = 200) -> None:
+    headers = {**HEADERS, "Prefer": "resolution=merge-duplicates,return=minimal"}
+    total = len(rows)
+    for i in range(0, total, batch_size):
+        chunk = rows[i : i + batch_size]
+        resp = requests.post(
+            f"{SUPABASE_URL}/rest/v1/song_lyrics",
+            headers=headers,
+            json=chunk,
+            timeout=60,
+        )
+        resp.raise_for_status()
+        done = min(i + batch_size, total)
+        print(f"[UPLOAD LYRICS] {done}/{total} เพลง ({done * 100 // total}%)")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Sync karaoke song list to Supabase")
+    parser = argparse.ArgumentParser(description="Sync karaoke song list and lyrics to Supabase")
     parser.add_argument("path", nargs="?", default=DEFAULT_SONGS_DIR, help="โฟลเดอร์คาราโอเกะ หรือไฟล์ Song.DBF / CSV / TXT")
     parser.add_argument("--dry-run", action="store_true", help="ทดสอบสแกนอย่างเดียว ไม่อัปโหลด")
-    parser.add_argument("--clear", action="store_true", help="ล้างรายชื่อเก่าบน Supabase ก่อนอัปโหลดใหม่")
+    parser.add_argument("--clear", action="store_true", help="ล้างข้อมูลเก่าบน Supabase ก่อนอัปโหลดใหม่")
+    parser.add_argument("--with-lyrics", action="store_true", help="อัปโหลดเนื้อเพลงจากไฟล์ .lyr ขึ้นไปด้วย")
+    parser.add_argument("--lyrics-only", action="store_true", help="อัปโหลดเฉพาะเนื้อเพลงจากไฟล์ .lyr (ไม่แก้รายชื่อเพลง)")
     args = parser.parse_args()
 
     if not args.path:
@@ -357,29 +436,45 @@ def main() -> None:
     if not target.exists():
         sys.exit(f"Error: ไม่พบไฟล์หรือโฟลเดอร์: {target}")
 
-    songs = collect_songs(target)
-    print(f"\nพบทั้งหมด {len(songs)} เพลง")
-    if not songs:
-        sys.exit("ไม่พบรายชื่อเพลงในตำแหน่งที่ระบุ ลองระบุไปที่โฟลเดอร์ Songs หรือไฟล์ Song.DBF โดยตรงครับ")
+    if not args.lyrics_only:
+        songs = collect_songs(target)
+        print(f"\nพบรายชื่อเพลงทั้งหมด {len(songs)} เพลง")
+        if not songs:
+            sys.exit("ไม่พบรายชื่อเพลงในตำแหน่งที่ระบุ ลองระบุไปที่โฟลเดอร์หลักคาราโอเกะหรือไฟล์ Song.DBF")
 
-    print("\nตัวอย่าง 15 เพลงแรก:")
-    for s in songs[:15]:
-        artist_txt = f" - {s['artist']}" if s["artist"] else ""
-        print(f"  [{s['code']}] {s['title']}{artist_txt} ({s['source']})")
+        print("\nตัวอย่าง 15 เพลงแรก:")
+        for s in songs[:15]:
+            artist_txt = f" - {s['artist']}" if s["artist"] else ""
+            print(f"  [{s['code']}] {s['title']}{artist_txt} ({s['source']})")
+
+        if not args.dry_run:
+            if not SUPABASE_URL or not SUPABASE_KEY:
+                sys.exit("Error: กรุณาตั้งค่า SUPABASE_URL และ SUPABASE_KEY ใน bridge/.env")
+            if args.clear:
+                clear_catalog()
+            print()
+            upload_songs(songs)
+
+    if args.lyrics_only or args.with_lyrics:
+        print(f"\n[SCAN LYRICS] กำลังสแกนไฟล์เนื้อเพลง (.lyr) ใน {target} ...")
+        lyrics_rows = collect_lyrics(target)
+        print(f"พบเนื้อเพลงทั้งหมด {len(lyrics_rows)} เพลง")
+        if lyrics_rows:
+            sample = lyrics_rows[0]
+            first_line = sample["lyrics"].splitlines()[0] if sample["lyrics"] else ""
+            print(f"  ตัวอย่าง: [{sample['code']}] {first_line[:60]}...")
+        if not args.dry_run and lyrics_rows:
+            if not SUPABASE_URL or not SUPABASE_KEY:
+                sys.exit("Error: กรุณาตั้งค่า SUPABASE_URL และ SUPABASE_KEY ใน bridge/.env")
+            if args.clear:
+                clear_lyrics()
+            print()
+            upload_lyrics(lyrics_rows)
 
     if args.dry_run:
         print("\n[DRY RUN] จบการทดสอบ (ยังไม่ได้อัปโหลดขึ้น Supabase)")
-        return
-
-    if not SUPABASE_URL or not SUPABASE_KEY:
-        sys.exit("Error: กรุณาตั้งค่า SUPABASE_URL และ SUPABASE_KEY ใน bridge/.env")
-
-    if args.clear:
-        clear_catalog()
-
-    print()
-    upload_songs(songs)
-    print("\nอัปโหลดรายชื่อเพลงเสร็จเรียบร้อย! ตอนนี้ค้นหาบนเว็บได้เลยครับ")
+    else:
+        print("\nอัปโหลดเสร็จเรียบร้อย!")
 
 
 if __name__ == "__main__":

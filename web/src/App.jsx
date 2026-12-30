@@ -7,11 +7,13 @@ import {
   Clock,
   Database,
   Disc3,
+  FileText,
   Flame,
   History,
   ListMusic,
   Lock,
   Mic2,
+  Pencil,
   Play,
   Plus,
   QrCode,
@@ -40,9 +42,11 @@ import {
   fetchHistory,
   fetchPopularSongs,
   fetchQueue,
+  fetchSongLyrics,
   finishAndAdvance,
   isConfigured,
   playSongNow,
+  saveSongLyrics,
   searchCatalog,
   subscribeBridgeStatus,
   subscribeQueue,
@@ -134,6 +138,60 @@ export default function App() {
   const [bridge, setBridge] = useState(null);
   const [copied, setCopied] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
+  const [lyricsModal, setLyricsModal] = useState(null);
+  const [lyricsFontSize, setLyricsFontSize] = useState(16);
+
+  const openLyrics = async ({ code, title, artist }) => {
+    const cleanCode = (code || '').trim();
+    const cleanTitle = (title || cleanCode || '').trim();
+    setLyricsModal({
+      code: cleanCode,
+      title: cleanTitle,
+      artist: (artist || '').trim(),
+      text: '',
+      loading: true,
+      editing: false,
+      draft: '',
+      saving: false,
+      error: '',
+    });
+    try {
+      const text = cleanCode ? await fetchSongLyrics(cleanCode) : '';
+      setLyricsModal((prev) =>
+        prev && prev.code === cleanCode
+          ? { ...prev, text, draft: text, loading: false }
+          : prev
+      );
+    } catch {
+      setLyricsModal((prev) =>
+        prev ? { ...prev, loading: false, error: 'โหลดเนื้อเพลงไม่สำเร็จ' } : prev
+      );
+    }
+  };
+
+  const handleSaveLyrics = async () => {
+    if (!lyricsModal || !lyricsModal.code) return;
+    setLyricsModal((prev) => ({ ...prev, saving: true, error: '' }));
+    try {
+      await saveSongLyrics(lyricsModal.code, lyricsModal.draft);
+      setLyricsModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              text: prev.draft.trim(),
+              editing: false,
+              saving: false,
+            }
+          : prev
+      );
+    } catch (err) {
+      setLyricsModal((prev) =>
+        prev
+          ? { ...prev, saving: false, error: err.message || 'บันทึกไม่สำเร็จ' }
+          : prev
+      );
+    }
+  };
 
   const [catalogCount, setCatalogCount] = useState(0);
   const [searchResults, setSearchResults] = useState([]);
@@ -567,6 +625,21 @@ export default function App() {
           )}
 
           <button
+            className="btn btn-ghost btn-sm"
+            type="button"
+            onClick={() =>
+              openLyrics({
+                code: nowPlaying.song_code || nowPlaying.query,
+                title: nowPlaying.song_title || nowPlaying.query,
+                artist: nowPlaying.song_artist || '',
+              })
+            }
+          >
+            <FileText size={14} />
+            เนื้อเพลง
+          </button>
+
+          <button
             className="btn btn-ok btn-sm"
             type="button"
             onClick={handleFinishCurrent}
@@ -686,6 +759,21 @@ export default function App() {
                       {STATUS_LABEL[item.status] || item.status}
                     </span>
 
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      type="button"
+                      title="เนื้อเพลง"
+                      onClick={() =>
+                        openLyrics({
+                          code: item.song_code || item.query,
+                          title: item.song_title || item.query,
+                          artist: item.song_artist || '',
+                        })
+                      }
+                    >
+                      <FileText size={13} />
+                    </button>
+
                     {item.status !== 'pending' && (
                       <button
                         className="btn btn-ghost btn-sm"
@@ -737,9 +825,26 @@ export default function App() {
                     </button>
                   </div>
                 ) : (
-                  <span className={`badge badge-${item.status}`}>
-                    {STATUS_LABEL[item.status] || item.status}
-                  </span>
+                  <div className="actions-row">
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      type="button"
+                      title="ดูเนื้อเพลง"
+                      onClick={() =>
+                        openLyrics({
+                          code: item.song_code || item.query,
+                          title: item.song_title || item.query,
+                          artist: item.song_artist || '',
+                        })
+                      }
+                    >
+                      <FileText size={13} />
+                      เนื้อเพลง
+                    </button>
+                    <span className={`badge badge-${item.status}`}>
+                      {STATUS_LABEL[item.status] || item.status}
+                    </span>
+                  </div>
                 )}
               </li>
             ))}
@@ -760,6 +865,20 @@ export default function App() {
                 </div>
 
                 <div className="actions-row">
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    type="button"
+                    title="ดูเนื้อเพลง"
+                    onClick={() =>
+                      openLyrics({
+                        code: item.song_code || item.query,
+                        title: item.song_title || item.query,
+                        artist: item.song_artist || '',
+                      })
+                    }
+                  >
+                    <FileText size={13} />
+                  </button>
                   <button
                     className="btn btn-ghost btn-sm"
                     type="button"
@@ -969,18 +1088,35 @@ export default function App() {
                               {song.artist ? <span>{song.artist}</span> : null}
                             </div>
                           </div>
-                          <button
-                            className="btn btn-primary btn-sm"
-                            type="button"
-                            disabled={submitting}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleSelectSong(song);
-                            }}
-                          >
-                            <Plus size={14} />
-                            เลือก
-                          </button>
+                          <div className="actions-row">
+                            <button
+                              className="btn btn-ghost btn-sm"
+                              type="button"
+                              title="ดูเนื้อเพลง"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openLyrics({
+                                  code: song.code,
+                                  title: song.title,
+                                  artist: song.artist || '',
+                                });
+                              }}
+                            >
+                              <FileText size={13} />
+                            </button>
+                            <button
+                              className="btn btn-primary btn-sm"
+                              type="button"
+                              disabled={submitting}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSelectSong(song);
+                              }}
+                            >
+                              <Plus size={14} />
+                              เลือก
+                            </button>
+                          </div>
                         </li>
                       ))}
                     </ul>
@@ -1030,18 +1166,35 @@ export default function App() {
                           <span className="count-badge">{song.play_count} ครั้ง</span>
                         </div>
                       </div>
-                      <button
-                        className="btn btn-primary btn-sm"
-                        type="button"
-                        disabled={submitting}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleSelectSong(song);
-                        }}
-                      >
-                        <Plus size={14} />
-                        เลือก
-                      </button>
+                      <div className="actions-row">
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          type="button"
+                          title="ดูเนื้อเพลง"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openLyrics({
+                              code: song.song_code || song.song_key,
+                              title: song.song_title,
+                              artist: song.song_artist || '',
+                            });
+                          }}
+                        >
+                          <FileText size={13} />
+                        </button>
+                        <button
+                          className="btn btn-primary btn-sm"
+                          type="button"
+                          disabled={submitting}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSelectSong(song);
+                          }}
+                        >
+                          <Plus size={14} />
+                          เลือก
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -1100,6 +1253,140 @@ export default function App() {
 
           {renderQueueAndHistoryCard(true)}
         </main>
+      )}
+
+      {lyricsModal && (
+        <div
+          className="pin-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="เนื้อเพลง"
+          onClick={() => setLyricsModal(null)}
+        >
+          <div className="lyrics-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="lyrics-header">
+              <div>
+                <h3>{lyricsModal.title}</h3>
+                <div className="lyrics-sub">
+                  {lyricsModal.code ? (
+                    <span className="code-badge">#{lyricsModal.code}</span>
+                  ) : null}
+                  {lyricsModal.artist ? <span>{lyricsModal.artist}</span> : null}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setLyricsModal(null)}
+                aria-label="ปิด"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="lyrics-toolbar">
+              <div className="actions-row">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setLyricsFontSize((s) => Math.max(13, s - 2))}
+                >
+                  A-
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setLyricsFontSize((s) => Math.min(28, s + 2))}
+                >
+                  A+
+                </button>
+              </div>
+
+              {!lyricsModal.loading && !lyricsModal.editing && lyricsModal.code && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    if (adminUnlocked) {
+                      setLyricsModal((prev) => ({
+                        ...prev,
+                        editing: true,
+                        draft: prev.text,
+                        error: '',
+                      }));
+                    } else {
+                      setLyricsModal(null);
+                      requestAdminView();
+                    }
+                  }}
+                >
+                  <Pencil size={13} />
+                  {lyricsModal.text ? 'แก้ไขเนื้อเพลง' : 'เพิ่มเนื้อเพลง'}
+                </button>
+              )}
+            </div>
+
+            <div className="lyrics-body">
+              {lyricsModal.loading ? (
+                <div className="empty-state">กำลังโหลดเนื้อเพลง...</div>
+              ) : lyricsModal.editing ? (
+                <textarea
+                  className="input lyrics-editor"
+                  value={lyricsModal.draft}
+                  onChange={(e) =>
+                    setLyricsModal((prev) => ({ ...prev, draft: e.target.value }))
+                  }
+                  placeholder="วางเนื้อเพลงที่นี่..."
+                  autoFocus
+                />
+              ) : lyricsModal.text ? (
+                <pre
+                  className="lyrics-text"
+                  style={{ fontSize: `${lyricsFontSize}px` }}
+                >
+                  {lyricsModal.text}
+                </pre>
+              ) : (
+                <div className="empty-state">
+                  ยังไม่มีเนื้อเพลงของเพลงนี้
+                  <br />
+                  (ซิงก์จากไฟล์ .lyr ด้วย <code>py sync_songs.py ... --lyrics-only</code>{' '}
+                  หรือกด &ldquo;เพิ่มเนื้อเพลง&rdquo; ด้านบน)
+                </div>
+              )}
+
+              {lyricsModal.error ? (
+                <div className="toast err">{lyricsModal.error}</div>
+              ) : null}
+            </div>
+
+            {lyricsModal.editing ? (
+              <div className="lyrics-footer">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() =>
+                    setLyricsModal((prev) => ({
+                      ...prev,
+                      editing: false,
+                      error: '',
+                    }))
+                  }
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={lyricsModal.saving}
+                  onClick={handleSaveLyrics}
+                >
+                  {lyricsModal.saving ? 'กำลังบันทึก...' : 'บันทึกเนื้อเพลง'}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
       )}
 
       {showPinModal && (

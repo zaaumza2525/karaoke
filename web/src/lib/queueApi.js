@@ -178,6 +178,57 @@ export async function clearSongStats() {
   if (error) throw error;
 }
 
+const DEMO_LYRICS_KEY = 'karaoke_demo_lyrics_v1';
+
+export async function fetchSongLyrics(code) {
+  const key = (code || '').trim();
+  if (!key) return '';
+  if (!isConfigured) {
+    try {
+      const map = JSON.parse(localStorage.getItem(DEMO_LYRICS_KEY) || '{}');
+      return map[key] || '';
+    } catch {
+      return '';
+    }
+  }
+
+  const { data, error } = await supabase
+    .from('song_lyrics')
+    .select('lyrics')
+    .eq('code', key)
+    .maybeSingle();
+  if (error) return '';
+  return data?.lyrics || '';
+}
+
+export async function saveSongLyrics(code, lyrics) {
+  const key = (code || '').trim();
+  const cleanLyrics = (lyrics || '').trim();
+  if (!key) throw new Error('ไม่พบรหัสเพลง');
+
+  if (!isConfigured) {
+    const map = JSON.parse(localStorage.getItem(DEMO_LYRICS_KEY) || '{}');
+    if (cleanLyrics) map[key] = cleanLyrics;
+    else delete map[key];
+    localStorage.setItem(DEMO_LYRICS_KEY, JSON.stringify(map));
+    return;
+  }
+
+  if (!cleanLyrics) {
+    const { error } = await supabase.from('song_lyrics').delete().eq('code', key);
+    if (error) throw error;
+    return;
+  }
+
+  const { error } = await supabase
+    .from('song_lyrics')
+    .upsert(
+      { code: key, lyrics: cleanLyrics, updated_at: new Date().toISOString() },
+      { onConflict: 'code' }
+    );
+  if (error) throw error;
+}
+
 export async function fetchCatalogCount() {
   if (!isConfigured) return 0;
   const { count, error } = await supabase
