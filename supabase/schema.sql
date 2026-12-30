@@ -37,6 +37,70 @@ create index if not exists idx_songs_catalog_title
 create index if not exists idx_songs_catalog_artist
   on public.songs_catalog (artist);
 
+create extension if not exists pg_trgm;
+
+create index if not exists idx_songs_catalog_search_trgm
+  on public.songs_catalog
+  using gin ((coalesce(title, '') || ' ' || coalesce(artist, '') || ' ' || coalesce(code, '')) gin_trgm_ops);
+
+create index if not exists idx_songs_catalog_title_trgm
+  on public.songs_catalog
+  using gin (title gin_trgm_ops);
+
+create or replace function public.search_songs_catalog(
+  search_query text,
+  max_results int default 25
+)
+returns table (
+  code text,
+  title text,
+  artist text,
+  source text
+)
+language plpgsql
+stable
+as $$
+declare
+  clean_q text := trim(regexp_replace(coalesce(search_query, ''), '\s+', ' ', 'g'));
+  tokens text[];
+  patterns text[];
+  first_tok text;
+begin
+  if clean_q = '' then
+    return;
+  end if;
+
+  tokens := regexp_split_to_array(clean_q, '\s+');
+  first_tok := tokens[1];
+  select array_agg('%' || tok || '%') into patterns from unnest(tokens) as tok;
+
+  return query
+  select
+    s.code,
+    s.title,
+    s.artist,
+    s.source
+  from public.songs_catalog s
+  where (coalesce(s.title, '') || ' ' || coalesce(s.artist, '') || ' ' || coalesce(s.code, '')) ilike all (patterns)
+  order by
+    case
+      when lower(s.title) = lower(clean_q) or lower(s.code) = lower(clean_q) then 0
+      when lower(s.title) like lower(clean_q) || '%' then 1
+      when lower(s.title) = lower(first_tok) then 2
+      when lower(s.title) like lower(first_tok) || '%' then 3
+      when lower(s.title) like '%' || lower(clean_q) || '%' then 4
+      when lower(s.title) like '%' || lower(first_tok) || '%' then 5
+      else 6
+    end asc,
+    char_length(s.title) asc,
+    s.title asc,
+    s.code asc
+  limit greatest(1, least(coalesce(max_results, 25), 50));
+end;
+$$;
+
+grant execute on function public.search_songs_catalog(text, int) to anon, authenticated;
+
 create table if not exists public.bridge_status (
   id text primary key,
   machine_name text default '',

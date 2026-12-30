@@ -13,13 +13,13 @@ export const supabase = isConfigured
   ? createClient(supabaseUrl, supabaseAnonKey)
   : null;
 
-const DEMO_STORAGE_KEY = 'karaoke_demo_queue_v1';
+const DEMO_STORAGE_KEY = 'karaoke_demo_queue_v2';
 const demoChannel =
   typeof BroadcastChannel !== 'undefined'
     ? new BroadcastChannel('karaoke_demo_queue')
     : null;
 
-function readDemoQueue() {
+function readDemoAll() {
   try {
     const raw = localStorage.getItem(DEMO_STORAGE_KEY);
     return raw ? JSON.parse(raw) : [];
@@ -28,20 +28,39 @@ function readDemoQueue() {
   }
 }
 
-function writeDemoQueue(items) {
+function writeDemoAll(items) {
   localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(items));
   demoChannel?.postMessage({ type: 'refresh' });
 }
 
 export async function fetchQueue() {
   if (!isConfigured) {
-    return readDemoQueue();
+    return readDemoAll()
+      .filter((i) => i.status !== 'done')
+      .sort((a, b) => a.position - b.position);
   }
   const { data, error } = await supabase
     .from('songs_queue')
     .select('*')
     .neq('status', 'done')
     .order('position', { ascending: true });
+  if (error) throw error;
+  return data ?? [];
+}
+
+export async function fetchHistory(limit = 50) {
+  if (!isConfigured) {
+    return readDemoAll()
+      .filter((i) => i.status === 'done')
+      .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))
+      .slice(0, limit);
+  }
+  const { data, error } = await supabase
+    .from('songs_queue')
+    .select('*')
+    .eq('status', 'done')
+    .order('updated_at', { ascending: false })
+    .limit(limit);
   if (error) throw error;
   return data ?? [];
 }
@@ -58,7 +77,8 @@ export async function addSong({
   if (!cleanQuery) throw new Error('กรุณากรอกชื่อเพลงหรือรหัสเพลง');
 
   if (!isConfigured) {
-    const items = readDemoQueue();
+    const items = readDemoAll();
+    const hasPlaying = items.some((i) => i.status === 'playing');
     const newItem = {
       id: crypto.randomUUID(),
       query: cleanQuery,
@@ -66,13 +86,13 @@ export async function addSong({
       song_title: songTitle,
       song_artist: songArtist,
       requested_by: cleanName,
-      status: 'pending',
+      status: hasPlaying ? 'pending' : 'playing',
       error_message: '',
       position: Date.now(),
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
-    writeDemoQueue([...items, newItem]);
+    writeDemoAll([...items, newItem]);
     return newItem;
   }
 
@@ -96,33 +116,32 @@ export async function fetchCatalogCount() {
   if (!isConfigured) return 0;
   const { count, error } = await supabase
     .from('songs_catalog')
-    .select('code', { count: 'exact', head: true });
+    .select('code', { count: 'estimated', head: true });
   if (error) return 0;
   return count ?? 0;
 }
 
-export async function searchCatalog(term) {
-  const clean = (term || '').trim().replaceAll(',', ' ');
+export async function searchCatalog(term, limit = 25) {
+  const clean = (term || '').trim();
   if (!clean || !isConfigured) return [];
-  const pattern = `%${clean}%`;
-  const { data, error } = await supabase
-    .from('songs_catalog')
-    .select('code,title,artist,source')
-    .or(`title.ilike.${pattern},artist.ilike.${pattern},code.ilike.${pattern}`)
-    .order('title', { ascending: true })
-    .limit(20);
+
+  const { data, error } = await supabase.rpc('search_songs_catalog', {
+    search_query: clean,
+    max_results: limit,
+  });
   if (error) throw error;
   return data ?? [];
 }
 
 export async function updateSongStatus(id, status, errorMessage = '') {
+  const now = new Date().toISOString();
   if (!isConfigured) {
-    const items = readDemoQueue().map((item) =>
+    const items = readDemoAll().map((item) =>
       item.id === id
-        ? { ...item, status, error_message: errorMessage, updated_at: new Date().toISOString() }
+        ? { ...item, status, error_message: errorMessage, updated_at: now }
         : item
     );
-    writeDemoQueue(items.filter((i) => i.status !== 'done'));
+    writeDemoAll(items);
     return;
   }
 
@@ -131,16 +150,91 @@ export async function updateSongStatus(id, status, errorMessage = '') {
     .update({
       status,
       error_message: errorMessage,
-      updated_at: new Date().toISOString(),
+      updated_at: now,
     })
+    .eq('id', id);
+  if (error) throw error;
+}
+
+/**
+ * Mark the currently playing song as done and automatically promote
+ * the next song in queue (lowest position, status sent/pending) to playing.
+ */
+export async function finishAndAdvance(currentId) {
+  const now = new Date().toISOString();
+  if (!isConfigured) {
+    const items = readDemoAll().map((item) =>
+      item.id === currentId ? { ...item, status: 'done', updated_at: now } : item
+    );
+    const next = items
+      .filter((i) => i.status === 'sent' || i.status === 'pending')
+      .sort((a, b) => a.position - b.position)[0];
+    const updated = next
+      ? items.map((i) =>
+          i.id === next.id ? { ...i, status: 'playing', updated_at: now } : i
+        )
+      : items;
+    writeDemoAll(updated);
+    return;
+  }
+
+  const { error: doneErr } = await supabase
+    .from('songs_queue')
+    .update({ status: 'done', updated_at: now })
+    .eq('id', currentId);
+  if (doneErr) throw doneErr;
+
+  const { data: nextRows, error: nextErr } = await supabase
+    .from('songs_queue')
+    .select('id')
+    .in('status', ['sent', 'pending'])
+    .neq('id', currentId)
+    .order('position', { ascending: true })
+    .limit(1);
+  if (nextErr) throw nextErr;
+
+  if (nextRows && nextRows.length > 0) {
+    const { error: promoErr } = await supabase
+      .from('songs_queue')
+      .update({ status: 'playing', updated_at: now })
+      .eq('id', nextRows[0].id);
+    if (promoErr) throw promoErr;
+  }
+}
+
+/**
+ * Set a specific song as playing (moving any previous playing song to done/history).
+ */
+export async function playSongNow(id) {
+  const now = new Date().toISOString();
+  if (!isConfigured) {
+    const items = readDemoAll().map((item) => {
+      if (item.id === id) return { ...item, status: 'playing', updated_at: now };
+      if (item.status === 'playing') return { ...item, status: 'done', updated_at: now };
+      return item;
+    });
+    writeDemoAll(items);
+    return;
+  }
+
+  const { error: prevErr } = await supabase
+    .from('songs_queue')
+    .update({ status: 'done', updated_at: now })
+    .eq('status', 'playing')
+    .neq('id', id);
+  if (prevErr) throw prevErr;
+
+  const { error } = await supabase
+    .from('songs_queue')
+    .update({ status: 'playing', updated_at: now })
     .eq('id', id);
   if (error) throw error;
 }
 
 export async function deleteSong(id) {
   if (!isConfigured) {
-    const items = readDemoQueue().filter((item) => item.id !== id);
-    writeDemoQueue(items);
+    const items = readDemoAll().filter((item) => item.id !== id);
+    writeDemoAll(items);
     return;
   }
 
@@ -150,14 +244,31 @@ export async function deleteSong(id) {
 
 export async function clearQueue() {
   if (!isConfigured) {
-    writeDemoQueue([]);
+    const items = readDemoAll().filter(
+      (item) => item.status === 'playing' || item.status === 'done'
+    );
+    writeDemoAll(items);
     return;
   }
 
   const { error } = await supabase
     .from('songs_queue')
     .delete()
-    .neq('status', 'playing');
+    .in('status', ['pending', 'sent', 'error']);
+  if (error) throw error;
+}
+
+export async function clearHistory() {
+  if (!isConfigured) {
+    const items = readDemoAll().filter((item) => item.status !== 'done');
+    writeDemoAll(items);
+    return;
+  }
+
+  const { error } = await supabase
+    .from('songs_queue')
+    .delete()
+    .eq('status', 'done');
   if (error) throw error;
 }
 

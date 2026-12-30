@@ -209,6 +209,43 @@ if sys.platform == "win32":
         if hwnd:
             user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl_thai)
             time.sleep(0.12)
+
+    def _get_window_title_windows(title_substring: str) -> str:
+        if not title_substring:
+            return ""
+        user32 = ctypes.windll.user32
+        target = title_substring.lower()
+        browser_markers = (
+            "google chrome",
+            "microsoft\u200b edge",
+            "microsoft edge",
+            "mozilla firefox",
+            "brave",
+            "opera",
+        )
+        found_title = ""
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum_cb(hwnd, _lparam):
+            nonlocal found_title
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value
+            lower = title.lower()
+            if any(b in lower for b in browser_markers):
+                return True
+            if target in lower:
+                found_title = title
+                return False
+            return True
+
+        user32.EnumWindows(enum_cb, 0)
+        return found_title
 else:
     def _send_unicode_text_windows(text: str, char_delay: float = 0.02) -> None:
         import pyautogui
@@ -219,6 +256,9 @@ else:
 
     def _ensure_thai_keyboard_layout_windows() -> None:
         return None
+
+    def _get_window_title_windows(title_substring: str) -> str:
+        return ""
 
 
 def validate_config() -> None:
@@ -357,6 +397,54 @@ DISPATCHERS = {
 }
 
 
+def fetch_active_queue() -> list[dict]:
+    params = {
+        "select": "id,query,song_code,song_title,status,position",
+        "status": "in.(playing,sent)",
+        "order": "position.asc",
+        "limit": "30",
+    }
+    resp = requests.get(
+        f"{SUPABASE_URL}/rest/v1/songs_queue",
+        headers=HEADERS,
+        params=params,
+        timeout=10,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def sync_now_playing_from_window() -> None:
+    """If the karaoke window title shows a queued song's code/title, auto-advance."""
+    if not WINDOW_TITLE_CONTAINS:
+        return
+    win_title = _get_window_title_windows(WINDOW_TITLE_CONTAINS)
+    if not win_title:
+        return
+    win_lower = win_title.lower()
+    active = fetch_active_queue()
+    if not active:
+        return
+
+    current_playing = next((s for s in active if s["status"] == "playing"), None)
+    queued_sent = [s for s in active if s["status"] == "sent"]
+    if not queued_sent:
+        return
+
+    for song in queued_sent:
+        code = (song.get("song_code") or "").strip().lower()
+        title = (song.get("song_title") or "").strip().lower()
+        matched = (len(code) >= 3 and code in win_lower) or (
+            len(title) >= 2 and title in win_lower
+        )
+        if matched:
+            if current_playing and current_playing["id"] != song["id"]:
+                update_song_status(current_playing["id"], "done")
+            update_song_status(song["id"], "playing")
+            print(f"[AUTO-NEXT] เลื่อนเป็นเพลง: {song.get('song_title') or song['query']}")
+            break
+
+
 def main() -> None:
     validate_config()
     dispatcher = DISPATCHERS[BRIDGE_MODE]
@@ -377,16 +465,24 @@ def main() -> None:
                 last_heartbeat = now
 
             pending = fetch_pending_songs()
-            for song in pending:
-                song_id = song["id"]
-                query = song["query"]
-                requested_by = song.get("requested_by") or ""
-                try:
-                    dispatcher(query, requested_by)
-                    update_song_status(song_id, "sent")
-                except Exception as exc:
-                    print(f"[ERROR] ส่งเพลง '{query}' ไม่สำเร็จ: {exc}")
-                    update_song_status(song_id, "error", str(exc))
+            if pending:
+                active = fetch_active_queue()
+                has_playing = any(s["status"] == "playing" for s in active)
+                for song in pending:
+                    song_id = song["id"]
+                    query = song["query"]
+                    requested_by = song.get("requested_by") or ""
+                    try:
+                        dispatcher(query, requested_by)
+                        next_status = "sent" if has_playing else "playing"
+                        update_song_status(song_id, next_status)
+                        if next_status == "playing":
+                            has_playing = True
+                    except Exception as exc:
+                        print(f"[ERROR] ส่งเพลง '{query}' ไม่สำเร็จ: {exc}")
+                        update_song_status(song_id, "error", str(exc))
+            else:
+                sync_now_playing_from_window()
         except KeyboardInterrupt:
             print("\nหยุดทำงานแล้ว")
             break
