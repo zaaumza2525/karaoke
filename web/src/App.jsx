@@ -19,12 +19,10 @@ import {
   Settings2,
   SkipForward,
   Trash2,
-  Wand2,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
-import NcnMaker from './components/NcnMaker';
 import {
   addSong,
   clearHistory,
@@ -51,13 +49,9 @@ const STATUS_LABEL = {
 };
 
 function getInitialView() {
-  if (window.location.hash === '#/admin' || window.location.pathname === '/admin') {
-    return 'admin';
-  }
-  if (window.location.hash === '#/maker' || window.location.pathname === '/maker') {
-    return 'maker';
-  }
-  return 'guest';
+  return window.location.hash === '#/admin' || window.location.pathname === '/admin'
+    ? 'admin'
+    : 'guest';
 }
 
 function formatTime(iso) {
@@ -115,8 +109,7 @@ export default function App() {
 
   const switchView = (next) => {
     setView(next);
-    window.location.hash =
-      next === 'admin' ? '#/admin' : next === 'maker' ? '#/maker' : '#/';
+    window.location.hash = next === 'admin' ? '#/admin' : '#/';
   };
 
   const loadAll = useCallback(async () => {
@@ -641,14 +634,6 @@ export default function App() {
               <Settings2 size={14} />
               แอดมิน / QR
             </button>
-            <button
-              className={`nav-tab ${view === 'maker' ? 'active' : ''}`}
-              onClick={() => switchView('maker')}
-              type="button"
-            >
-              <Wand2 size={14} />
-              ทำไฟล์ NCN
-            </button>
           </nav>
         </div>
       </header>
@@ -663,11 +648,9 @@ export default function App() {
         </div>
       )}
 
-      {view !== 'maker' && renderNowPlayingBar()}
+      {renderNowPlayingBar()}
 
-      {view === 'maker' ? (
-        <NcnMaker />
-      ) : view === 'guest' ? (
+      {view === 'guest' ? (
         <main className="grid-guest">
           <section className="card">
             <div className="card-header">
