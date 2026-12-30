@@ -7,11 +7,18 @@ Karaoke Desktop Bridge Agent
   - hotkey : พิมพ์ชื่อ/รหัสเพลงเข้าโปรแกรมคาราโอเกะ (รองรับภาษาไทยผ่าน SendInput Unicode)
   - file   : เขียนชื่อ/รหัสเพลงต่อท้ายไฟล์ text (queue.txt)
   - vlc    : ส่งเข้าคิว VLC ผ่าน HTTP Interface
+
+ความสามารถเพิ่มเติม:
+  - อ่านความยาวเพลงจริง (วินาที) จากไฟล์ .mid (เมื่อตั้ง KARAOKE_SONGS_DIR)
+  - ตรวจจับและเลื่อนเป็นเพลงถัดไปอัตโนมัติเมื่อเพลงเล่นจบ (ทั้งจากชื่อหน้าต่างและเวลาของเพลง)
+  - รับคำสั่งข้ามเพลงจากหน้าเว็บแล้วกดปุ่มข้ามในโปรแกรมทันที (HOTKEY_SKIP_SONG=end)
+  - ล้างข้อมูลคิวและประวัติอัตโนมัติเมื่อครบ 24 ชั่วโมงนับจากเพลงแรก
 """
 
 import ctypes
 import os
 import socket
+import struct
 import sys
 import time
 from ctypes import wintypes
@@ -32,10 +39,14 @@ BRIDGE_MODE = os.getenv("BRIDGE_MODE", "print").strip().lower()
 HOTKEY_INPUT_METHOD = os.getenv("HOTKEY_INPUT_METHOD", "type").strip().lower()
 HOTKEY_BEFORE_PASTE = os.getenv("HOTKEY_BEFORE_PASTE", "").strip()
 HOTKEY_AFTER_PASTE = os.getenv("HOTKEY_AFTER_PASTE", "enter").strip()
+HOTKEY_SKIP_SONG = os.getenv("HOTKEY_SKIP_SONG", "end").strip()
 HOTKEY_DELAY = float(os.getenv("HOTKEY_DELAY_SECONDS", "0.3"))
 HOTKEY_CHAR_DELAY = float(os.getenv("HOTKEY_CHAR_DELAY_SECONDS", "0.02"))
 CLICK_XY_BEFORE_PASTE = os.getenv("CLICK_XY_BEFORE_PASTE", "").strip()
 WINDOW_TITLE_CONTAINS = os.getenv("WINDOW_TITLE_CONTAINS", "").strip()
+
+KARAOKE_SONGS_DIR = os.getenv("KARAOKE_SONGS_DIR", "").strip()
+DEFAULT_SONG_DURATION = int(os.getenv("DEFAULT_SONG_DURATION_SECONDS", "240"))
 
 QUEUE_FILE_PATH = Path(os.getenv("QUEUE_FILE_PATH", "queue.txt"))
 
@@ -48,8 +59,149 @@ HEADERS = {
     "Content-Type": "application/json",
 }
 
+_MIDI_INDEX: dict[str, Path] | None = None
 
-# --- Windows Win32 SendInput (Unicode) & Auto-Focus helpers ---
+
+# --- Pure-Python MIDI duration parser ---
+def _read_varlen(data: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    n = len(data)
+    while pos < n:
+        b = data[pos]
+        pos += 1
+        val = (val << 7) | (b & 0x7F)
+        if not (b & 0x80):
+            break
+    return val, pos
+
+
+def get_midi_duration_seconds(path: Path) -> int:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return 0
+    if len(data) < 14 or data[:4] != b"MThd":
+        return 0
+
+    header_len = struct.unpack(">I", data[4:8])[0]
+    track_count = struct.unpack(">H", data[10:12])[0]
+    division = struct.unpack(">H", data[12:14])[0]
+    ppq = 480 if (division & 0x8000) else (division or 480)
+
+    offset = 8 + header_len
+    tempo_changes: list[tuple[int, int]] = [(0, 500000)]
+    max_tick = 0
+    total_len = len(data)
+
+    for _ in range(track_count):
+        if offset + 8 > total_len:
+            break
+        chunk_id = data[offset : offset + 4]
+        chunk_len = struct.unpack(">I", data[offset + 4 : offset + 8])[0]
+        offset += 8
+        track_end = min(total_len, offset + chunk_len)
+        if chunk_id != b"MTrk":
+            offset = track_end
+            continue
+
+        pos = offset
+        tick = 0
+        running = 0
+        while pos < track_end:
+            delta, pos = _read_varlen(data, pos)
+            tick += delta
+            if tick > max_tick:
+                max_tick = tick
+            if pos >= track_end:
+                break
+
+            status = data[pos]
+            if status < 0x80:
+                status = running
+            else:
+                pos += 1
+                if status < 0xF0:
+                    running = status
+
+            if status == 0xFF:
+                if pos >= track_end:
+                    break
+                meta = data[pos]
+                pos += 1
+                length, pos = _read_varlen(data, pos)
+                if meta == 0x51 and length == 3 and pos + 3 <= track_end:
+                    tempo_us = (data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2]
+                    if tempo_us > 0:
+                        tempo_changes.append((tick, tempo_us))
+                pos += length
+            elif status in (0xF0, 0xF7):
+                length, pos = _read_varlen(data, pos)
+                pos += length
+            else:
+                ev_type = status & 0xF0
+                pos += 1 if ev_type in (0xC0, 0xD0) else 2
+
+        offset = track_end
+
+    if max_tick <= 0:
+        return 0
+
+    tempo_changes.sort(key=lambda x: x[0])
+    acc_sec = 0.0
+    last_tick = 0
+    last_tempo = 500000
+    for tc_tick, tc_tempo in tempo_changes:
+        if tc_tick > max_tick:
+            break
+        if tc_tick > last_tick:
+            acc_sec += ((tc_tick - last_tick) * last_tempo) / (ppq * 1_000_000.0)
+            last_tick = tc_tick
+        last_tempo = tc_tempo
+
+    if max_tick > last_tick:
+        acc_sec += ((max_tick - last_tick) * last_tempo) / (ppq * 1_000_000.0)
+
+    return max(15, int(round(acc_sec)))
+
+
+def _ensure_midi_index() -> dict[str, Path]:
+    global _MIDI_INDEX
+    if _MIDI_INDEX is not None:
+        return _MIDI_INDEX
+    _MIDI_INDEX = {}
+    if not KARAOKE_SONGS_DIR:
+        return _MIDI_INDEX
+    root = Path(KARAOKE_SONGS_DIR)
+    if not root.exists():
+        return _MIDI_INDEX
+    print(f"[INDEX] กำลังทำดัชนีไฟล์ .mid ใน {root} เพื่ออ่านเวลาของแต่ละเพลง...")
+    count = 0
+    for ext in ("*.mid", "*.MID"):
+        for p in root.rglob(ext):
+            code = p.stem.strip().lower()
+            if code and code not in _MIDI_INDEX:
+                _MIDI_INDEX[code] = p
+                count += 1
+    print(f"[INDEX] พบไฟล์ .mid สำหรับอ่านเวลาเพลง {count:,} เพลง")
+    return _MIDI_INDEX
+
+
+def resolve_song_duration(song: dict) -> int:
+    existing = int(song.get("duration_sec") or 0)
+    if existing > 0:
+        return existing
+    code = (song.get("song_code") or song.get("query") or "").strip().lower()
+    if code and KARAOKE_SONGS_DIR:
+        idx = _ensure_midi_index()
+        mid_path = idx.get(code)
+        if mid_path:
+            dur = get_midi_duration_seconds(mid_path)
+            if dur > 0:
+                return dur
+    return max(30, DEFAULT_SONG_DURATION)
+
+
+# --- Windows Win32 SendInput (Unicode), Auto-Focus & Thai Layout helpers ---
 if sys.platform == "win32":
     INPUT_KEYBOARD = 1
     KEYEVENTF_UNICODE = 0x0004
@@ -288,9 +440,21 @@ def send_heartbeat() -> None:
     ).raise_for_status()
 
 
+def run_24h_cleanup() -> None:
+    resp = requests.post(
+        f"{SUPABASE_URL}/rest/v1/rpc/cleanup_expired_session_24h",
+        headers=HEADERS,
+        json={},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    if resp.json() is True:
+        print("[CLEANUP] ล้างคิวและประวัติอัตโนมัติ (ครบ 24 ชั่วโมงนับจากเพลงแรก)")
+
+
 def fetch_pending_songs() -> list[dict]:
     params = {
-        "select": "id,query,requested_by,position",
+        "select": "id,query,song_code,song_title,requested_by,duration_sec,position",
         "status": "eq.pending",
         "order": "position.asc",
         "limit": "10",
@@ -305,12 +469,40 @@ def fetch_pending_songs() -> list[dict]:
     return resp.json()
 
 
-def update_song_status(song_id: str, status: str, error_message: str = "") -> None:
-    payload = {
+def fetch_active_queue() -> list[dict]:
+    params = {
+        "select": "id,query,song_code,song_title,status,duration_sec,started_at,position",
+        "status": "in.(playing,sent)",
+        "order": "position.asc",
+        "limit": "30",
+    }
+    resp = requests.get(
+        f"{SUPABASE_URL}/rest/v1/songs_queue",
+        headers=HEADERS,
+        params=params,
+        timeout=10,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def update_song_status(
+    song_id: str,
+    status: str,
+    error_message: str = "",
+    duration_sec: int | None = None,
+    started_at: str | None = None,
+) -> None:
+    payload: dict = {
         "status": status,
         "error_message": error_message[:300],
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if duration_sec is not None:
+        payload["duration_sec"] = int(duration_sec)
+    if started_at is not None:
+        payload["started_at"] = started_at
+
     resp = requests.patch(
         f"{SUPABASE_URL}/rest/v1/songs_queue",
         headers=HEADERS,
@@ -358,10 +550,8 @@ def dispatch_hotkey(query: str, requested_by: str) -> None:
         time.sleep(HOTKEY_DELAY)
 
     if HOTKEY_INPUT_METHOD == "type":
-        # ถ้ามีภาษาไทย ให้สลับคีย์บอร์ดหน้าต่างปลายทางเป็นไทย (0x041E) เพื่อกันกลายเป็น ??????
         if any("\u0e00" <= ch <= "\u0e7f" for ch in query):
             _ensure_thai_keyboard_layout_windows()
-        # พิมพ์ทีละตัวอักษรแบบ Unicode SendInput (เหมาะกับ eXtreme / Nick Karaoke ที่ไม่รับ Ctrl+V)
         _send_unicode_text_windows(query, HOTKEY_CHAR_DELAY)
     else:
         import pyperclip
@@ -376,6 +566,31 @@ def dispatch_hotkey(query: str, requested_by: str) -> None:
         pyautogui.hotkey(*_parse_hotkey(HOTKEY_AFTER_PASTE))
 
     print(f"[HOTKEY:{HOTKEY_INPUT_METHOD}] ส่งเข้าโปรแกรมแล้ว: {query}")
+
+
+def dispatch_skip_hotkey() -> None:
+    if BRIDGE_MODE == "vlc":
+        requests.get(
+            f"{VLC_HTTP_URL}/requests/status.json",
+            params={"command": "pl_next"},
+            auth=("", VLC_HTTP_PASSWORD),
+            timeout=10,
+        ).raise_for_status()
+        print("[SKIP:VLC] ข้ามไปเพลงถัดไปใน VLC แล้ว")
+        return
+
+    if BRIDGE_MODE != "hotkey" or not HOTKEY_SKIP_SONG:
+        print("[SKIP] ข้ามเพลง (โหมดทดสอบ/ไม่ได้ตั้ง HOTKEY_SKIP_SONG)")
+        return
+
+    import pyautogui
+
+    pyautogui.FAILSAFE = True
+    if WINDOW_TITLE_CONTAINS:
+        if _focus_window_windows(WINDOW_TITLE_CONTAINS):
+            time.sleep(HOTKEY_DELAY)
+    pyautogui.hotkey(*_parse_hotkey(HOTKEY_SKIP_SONG))
+    print(f"[SKIP] กดปุ่มข้ามเพลง ({HOTKEY_SKIP_SONG}) ในโปรแกรมคาราโอเกะแล้ว")
 
 
 def dispatch_vlc(query: str, requested_by: str) -> None:
@@ -397,52 +612,117 @@ DISPATCHERS = {
 }
 
 
-def fetch_active_queue() -> list[dict]:
-    params = {
-        "select": "id,query,song_code,song_title,status,position",
-        "status": "in.(playing,sent)",
-        "order": "position.asc",
-        "limit": "30",
-    }
+def handle_pending_commands() -> None:
     resp = requests.get(
-        f"{SUPABASE_URL}/rest/v1/songs_queue",
+        f"{SUPABASE_URL}/rest/v1/bridge_status",
         headers=HEADERS,
-        params=params,
+        params={"select": "pending_command", "id": f"eq.{BRIDGE_ID}", "limit": "1"},
         timeout=10,
     )
     resp.raise_for_status()
-    return resp.json()
+    rows = resp.json()
+    if not rows:
+        return
+    cmd = (rows[0].get("pending_command") or "").strip().lower()
+    if not cmd:
+        return
+
+    # Clear command first so it never triggers twice
+    requests.patch(
+        f"{SUPABASE_URL}/rest/v1/bridge_status",
+        headers=HEADERS,
+        params={"id": f"eq.{BRIDGE_ID}"},
+        json={"pending_command": ""},
+        timeout=10,
+    ).raise_for_status()
+
+    if cmd == "skip":
+        dispatch_skip_hotkey()
 
 
-def sync_now_playing_from_window() -> None:
-    """If the karaoke window title shows a queued song's code/title, auto-advance."""
-    if not WINDOW_TITLE_CONTAINS:
-        return
-    win_title = _get_window_title_windows(WINDOW_TITLE_CONTAINS)
-    if not win_title:
-        return
-    win_lower = win_title.lower()
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def sync_now_playing_and_auto_advance() -> None:
+    """Detect finished songs via (1) karaoke window title change or (2) elapsed song duration."""
     active = fetch_active_queue()
     if not active:
         return
 
     current_playing = next((s for s in active if s["status"] == "playing"), None)
     queued_sent = [s for s in active if s["status"] == "sent"]
-    if not queued_sent:
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+
+    # If nothing is marked playing yet, promote first sent song
+    if not current_playing and queued_sent:
+        first = queued_sent[0]
+        dur = resolve_song_duration(first)
+        update_song_status(first["id"], "playing", duration_sec=dur, started_at=now_iso)
+        print(f"[NOW PLAYING] {first.get('song_title') or first['query']} ({dur}s)")
         return
 
-    for song in queued_sent:
-        code = (song.get("song_code") or "").strip().lower()
-        title = (song.get("song_title") or "").strip().lower()
-        matched = (len(code) >= 3 and code in win_lower) or (
-            len(title) >= 2 and title in win_lower
+    if not current_playing:
+        return
+
+    # Backfill started_at / duration_sec if missing (e.g. promoted manually from web)
+    cur_dur = int(current_playing.get("duration_sec") or 0)
+    cur_started = _parse_iso(current_playing.get("started_at"))
+    if cur_dur <= 0 or cur_started is None:
+        resolved_dur = resolve_song_duration(current_playing)
+        update_song_status(
+            current_playing["id"],
+            "playing",
+            duration_sec=resolved_dur,
+            started_at=(cur_started or now_dt).isoformat(),
         )
-        if matched:
-            if current_playing and current_playing["id"] != song["id"]:
-                update_song_status(current_playing["id"], "done")
-            update_song_status(song["id"], "playing")
-            print(f"[AUTO-NEXT] เลื่อนเป็นเพลง: {song.get('song_title') or song['query']}")
-            break
+        cur_dur = resolved_dur
+        cur_started = cur_started or now_dt
+
+    # 1. Check karaoke window title for a queued song match
+    if WINDOW_TITLE_CONTAINS and queued_sent:
+        win_title = _get_window_title_windows(WINDOW_TITLE_CONTAINS)
+        if win_title:
+            win_lower = win_title.lower()
+            for song in queued_sent:
+                code = (song.get("song_code") or "").strip().lower()
+                title = (song.get("song_title") or "").strip().lower()
+                matched = (len(code) >= 3 and code in win_lower) or (
+                    len(title) >= 2 and title in win_lower
+                )
+                if matched:
+                    update_song_status(current_playing["id"], "done")
+                    next_dur = resolve_song_duration(song)
+                    update_song_status(
+                        song["id"], "playing", duration_sec=next_dur, started_at=now_iso
+                    )
+                    print(
+                        f"[AUTO-NEXT:TITLE] เลื่อนเป็นเพลง: {song.get('song_title') or song['query']}"
+                    )
+                    return
+
+    # 2. Check elapsed duration -> auto-mark finished and advance to next song
+    elapsed = (now_dt - cur_started).total_seconds()
+    if cur_dur > 0 and elapsed >= cur_dur:
+        update_song_status(current_playing["id"], "done")
+        print(
+            f"[AUTO-DONE] จบเพลง: {current_playing.get('song_title') or current_playing['query']} ({cur_dur}s)"
+        )
+        if queued_sent:
+            nxt = queued_sent[0]
+            next_dur = resolve_song_duration(nxt)
+            update_song_status(
+                nxt["id"], "playing", duration_sec=next_dur, started_at=now_iso
+            )
+            print(
+                f"[AUTO-NEXT:TIMER] เลื่อนเป็นเพลง: {nxt.get('song_title') or nxt['query']} ({next_dur}s)"
+            )
 
 
 def main() -> None:
@@ -454,15 +734,26 @@ def main() -> None:
     )
     if WINDOW_TITLE_CONTAINS:
         print(f"Auto-focus window containing: '{WINDOW_TITLE_CONTAINS}'")
-    print("กด Ctrl+C เพื่อหยุดทำงาน\n")
+    if KARAOKE_SONGS_DIR:
+        print(f"MIDI duration lookup dir: '{KARAOKE_SONGS_DIR}'")
+    else:
+        print(f"Default song duration: {DEFAULT_SONG_DURATION}s (ตั้ง KARAOKE_SONGS_DIR ใน .env เพื่ออ่านเวลาจริงจากไฟล์ .mid)")
+    print(f"Skip hotkey: '{HOTKEY_SKIP_SONG}' | กด Ctrl+C เพื่อหยุดทำงาน\n")
 
     last_heartbeat = 0.0
+    last_cleanup = 0.0
     while True:
         try:
             now = time.time()
             if now - last_heartbeat >= 10:
                 send_heartbeat()
                 last_heartbeat = now
+
+            if now - last_cleanup >= 300:
+                run_24h_cleanup()
+                last_cleanup = now
+
+            handle_pending_commands()
 
             pending = fetch_pending_songs()
             if pending:
@@ -472,17 +763,24 @@ def main() -> None:
                     song_id = song["id"]
                     query = song["query"]
                     requested_by = song.get("requested_by") or ""
+                    dur = resolve_song_duration(song)
                     try:
                         dispatcher(query, requested_by)
-                        next_status = "sent" if has_playing else "playing"
-                        update_song_status(song_id, next_status)
-                        if next_status == "playing":
+                        if not has_playing:
+                            update_song_status(
+                                song_id,
+                                "playing",
+                                duration_sec=dur,
+                                started_at=datetime.now(timezone.utc).isoformat(),
+                            )
                             has_playing = True
+                        else:
+                            update_song_status(song_id, "sent", duration_sec=dur)
                     except Exception as exc:
                         print(f"[ERROR] ส่งเพลง '{query}' ไม่สำเร็จ: {exc}")
                         update_song_status(song_id, "error", str(exc))
             else:
-                sync_now_playing_from_window()
+                sync_now_playing_and_auto_advance()
         except KeyboardInterrupt:
             print("\nหยุดทำงานแล้ว")
             break

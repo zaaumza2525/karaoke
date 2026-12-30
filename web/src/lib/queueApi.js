@@ -156,11 +156,45 @@ export async function updateSongStatus(id, status, errorMessage = '') {
   if (error) throw error;
 }
 
+export async function cleanupExpiredSession24h() {
+  if (!isConfigured) {
+    const all = readDemoAll();
+    if (all.length === 0) return false;
+    const earliest = Math.min(...all.map((i) => new Date(i.created_at).getTime()));
+    if (Date.now() - earliest >= 24 * 60 * 60 * 1000) {
+      writeDemoAll([]);
+      return true;
+    }
+    return false;
+  }
+
+  const { data, error } = await supabase.rpc('cleanup_expired_session_24h');
+  if (error) return false;
+  return Boolean(data);
+}
+
+export async function sendBridgeCommand(command) {
+  if (!isConfigured || !command) return;
+  const { data } = await supabase
+    .from('bridge_status')
+    .select('id')
+    .order('last_seen', { ascending: false })
+    .limit(1);
+  const bridgeId = data?.[0]?.id;
+  if (!bridgeId) return;
+
+  await supabase
+    .from('bridge_status')
+    .update({ pending_command: command })
+    .eq('id', bridgeId);
+}
+
 /**
- * Mark the currently playing song as done and automatically promote
- * the next song in queue (lowest position, status sent/pending) to playing.
+ * Mark the currently playing song as done, automatically promote the next song
+ * in queue to playing (with started_at = now), and optionally trigger the PC
+ * bridge to press the skip key in eXtreme Karaoke.
  */
-export async function finishAndAdvance(currentId) {
+export async function finishAndAdvance(currentId, { triggerBridgeSkip = true } = {}) {
   const now = new Date().toISOString();
   if (!isConfigured) {
     const items = readDemoAll().map((item) =>
@@ -171,7 +205,15 @@ export async function finishAndAdvance(currentId) {
       .sort((a, b) => a.position - b.position)[0];
     const updated = next
       ? items.map((i) =>
-          i.id === next.id ? { ...i, status: 'playing', updated_at: now } : i
+          i.id === next.id
+            ? {
+                ...i,
+                status: 'playing',
+                started_at: now,
+                duration_sec: i.duration_sec || 240,
+                updated_at: now,
+              }
+            : i
         )
       : items;
     writeDemoAll(updated);
@@ -196,9 +238,13 @@ export async function finishAndAdvance(currentId) {
   if (nextRows && nextRows.length > 0) {
     const { error: promoErr } = await supabase
       .from('songs_queue')
-      .update({ status: 'playing', updated_at: now })
+      .update({ status: 'playing', started_at: now, updated_at: now })
       .eq('id', nextRows[0].id);
     if (promoErr) throw promoErr;
+  }
+
+  if (triggerBridgeSkip) {
+    await sendBridgeCommand('skip');
   }
 }
 
@@ -209,7 +255,15 @@ export async function playSongNow(id) {
   const now = new Date().toISOString();
   if (!isConfigured) {
     const items = readDemoAll().map((item) => {
-      if (item.id === id) return { ...item, status: 'playing', updated_at: now };
+      if (item.id === id) {
+        return {
+          ...item,
+          status: 'playing',
+          started_at: now,
+          duration_sec: item.duration_sec || 240,
+          updated_at: now,
+        };
+      }
       if (item.status === 'playing') return { ...item, status: 'done', updated_at: now };
       return item;
     });
@@ -226,7 +280,7 @@ export async function playSongNow(id) {
 
   const { error } = await supabase
     .from('songs_queue')
-    .update({ status: 'playing', updated_at: now })
+    .update({ status: 'playing', started_at: now, updated_at: now })
     .eq('id', id);
   if (error) throw error;
 }

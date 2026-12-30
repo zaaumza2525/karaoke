@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import {
   addSong,
+  cleanupExpiredSession24h,
   clearHistory,
   clearQueue,
   deleteSong,
@@ -66,6 +67,13 @@ function formatTime(iso) {
   }
 }
 
+function formatDuration(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
 function SongQueueDisplay({ item, showTime = false }) {
   const hasCatalogInfo = Boolean(item.song_title);
   return (
@@ -73,6 +81,12 @@ function SongQueueDisplay({ item, showTime = false }) {
       <div className="queue-query">{hasCatalogInfo ? item.song_title : item.query}</div>
       <div className="queue-meta">
         {item.song_code ? <span className="code-badge">#{item.song_code}</span> : null}
+        {item.duration_sec > 0 ? (
+          <span className="dur-badge">
+            <Clock size={11} />
+            {formatDuration(item.duration_sec)}
+          </span>
+        ) : null}
         {item.song_artist ? <span>{item.song_artist}</span> : null}
         <span>
           {item.requested_by ? `ขอโดย ${item.requested_by}` : 'ไม่ระบุชื่อ'}
@@ -104,8 +118,10 @@ export default function App() {
   const [searchResults, setSearchResults] = useState([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const searchSeqRef = useRef(0);
   const searchInputRef = useRef(null);
+  const autoAdvancedIdRef = useRef(null);
 
   const switchView = (next) => {
     setView(next);
@@ -139,16 +155,22 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadAll();
+    cleanupExpiredSession24h()
+      .catch(() => false)
+      .finally(() => {
+        loadAll();
+      });
     loadBridge();
     loadCatalogCount();
     const unsubQueue = subscribeQueue(loadAll);
     const unsubBridge = subscribeBridgeStatus(loadBridge);
-    const interval = setInterval(loadBridge, 15000);
+    const bridgeTimer = setInterval(loadBridge, 15000);
+    const clockTimer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => {
       unsubQueue();
       unsubBridge();
-      clearInterval(interval);
+      clearInterval(bridgeTimer);
+      clearInterval(clockTimer);
     };
   }, [loadAll, loadBridge, loadCatalogCount]);
 
@@ -301,11 +323,52 @@ export default function App() {
     searchInputRef.current?.blur();
   };
 
+  const nowPlayingTiming = useMemo(() => {
+    if (!nowPlaying) return null;
+    const totalSec = Number(nowPlaying.duration_sec) || 0;
+    const startTs = nowPlaying.started_at || nowPlaying.updated_at;
+    const elapsedSec = startTs
+      ? Math.max(0, Math.floor((nowMs - new Date(startTs).getTime()) / 1000))
+      : 0;
+    const remainingSec = totalSec > 0 ? Math.max(0, totalSec - elapsedSec) : 0;
+    const pct = totalSec > 0 ? Math.min(100, (elapsedSec / totalSec) * 100) : 0;
+    return { totalSec, elapsedSec, remainingSec, pct };
+  }, [nowPlaying, nowMs]);
+
+  // Auto-advance safety net when current song reaches its full duration
+  useEffect(() => {
+    if (!nowPlaying || !nowPlayingTiming || nowPlayingTiming.totalSec <= 0) return;
+    if (nowPlayingTiming.elapsedSec < nowPlayingTiming.totalSec) return;
+    if (autoAdvancedIdRef.current === nowPlaying.id) return;
+
+    autoAdvancedIdRef.current = nowPlaying.id;
+    finishAndAdvance(nowPlaying.id, { triggerBridgeSkip: false })
+      .then(() => loadAll())
+      .catch(() => {
+        autoAdvancedIdRef.current = null;
+      });
+  }, [nowPlaying, nowPlayingTiming, loadAll]);
+
+  const sessionResetLabel = useMemo(() => {
+    const all = [...queue, ...history];
+    if (all.length === 0) return null;
+    const earliestMs = Math.min(
+      ...all
+        .map((i) => new Date(i.created_at).getTime())
+        .filter((t) => Number.isFinite(t))
+    );
+    if (!Number.isFinite(earliestMs)) return null;
+    const remainingMs = Math.max(0, earliestMs + 24 * 60 * 60 * 1000 - nowMs);
+    const hrs = Math.floor(remainingMs / 3600000);
+    const mins = Math.floor((remainingMs % 3600000) / 60000);
+    return `ล้างอัตโนมัติใน ${hrs} ชม. ${mins} นาที`;
+  }, [queue, history, nowMs]);
+
   const handleFinishCurrent = async () => {
     if (!nowPlaying || advancing) return;
     setAdvancing(true);
     try {
-      await finishAndAdvance(nowPlaying.id);
+      await finishAndAdvance(nowPlaying.id, { triggerBridgeSkip: true });
       await loadAll();
     } catch (err) {
       setFeedback({ type: 'err', text: err.message || 'เลื่อนเพลงถัดไปไม่สำเร็จ' });
@@ -383,6 +446,26 @@ export default function App() {
                   : 'ไม่ระบุชื่อ'}
               </span>
             </div>
+
+            {nowPlayingTiming && nowPlayingTiming.totalSec > 0 ? (
+              <div className="np-progress-wrap">
+                <div className="np-progress-bar">
+                  <div
+                    className="np-progress-fill"
+                    style={{ width: `${nowPlayingTiming.pct}%` }}
+                  />
+                </div>
+                <div className="np-time-row">
+                  <span>
+                    {formatDuration(
+                      Math.min(nowPlayingTiming.elapsedSec, nowPlayingTiming.totalSec)
+                    )}{' '}
+                    / {formatDuration(nowPlayingTiming.totalSec)}
+                  </span>
+                  <span>เหลือ {formatDuration(nowPlayingTiming.remainingSec)}</span>
+                </div>
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -400,10 +483,10 @@ export default function App() {
             type="button"
             onClick={handleFinishCurrent}
             disabled={advancing}
-            title="นำเพลงนี้ออกไปเก็บในประวัติ แล้วเลื่อนเพลงถัดไปขึ้นมาเล่น"
+            title="ข้ามเพลงนี้ในโปรแกรมทันที แล้วเลื่อนเพลงถัดไปขึ้นมาเล่น"
           >
             <SkipForward size={14} />
-            {advancing ? 'กำลังเลื่อน...' : 'เล่นจบแล้ว → เพลงถัดไป'}
+            {advancing ? 'กำลังข้าม...' : 'ข้ามเพลง → ถัดไป'}
           </button>
         </div>
       </section>
@@ -817,6 +900,13 @@ export default function App() {
               <Database size={13} />
               คลังเพลง: {catalogCount.toLocaleString()} เพลง
             </div>
+
+            {sessionResetLabel ? (
+              <div className="bridge-pill bridge-offline">
+                <Clock size={13} />
+                {sessionResetLabel}
+              </div>
+            ) : null}
           </aside>
 
           {renderQueueAndHistoryCard(true)}
