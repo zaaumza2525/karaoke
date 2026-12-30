@@ -7,6 +7,7 @@ web/.env
 web/.env.local
 bridge/.env
 bridge/queue.txt
+bridge/bridge.log
 __pycache__/
 *.pyc
 .DS_Store
