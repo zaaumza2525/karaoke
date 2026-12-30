@@ -1,0 +1,12 @@
+node_modules/
+web/node_modules/
+web/dist/
+.env
+.env.local
+web/.env
+web/.env.local
+bridge/.env
+bridge/queue.txt
+__pycache__/
+*.pyc
+.DS_Store

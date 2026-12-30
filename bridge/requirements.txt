@@ -1,0 +1,5 @@
+python-dotenv>=1.0.1
+requests>=2.32.3
+# สำหรับโหมด hotkey (กดคีย์บอร์ดจำลองเข้าโปรแกรมคาราโอเกะบน Windows/PC)
+pyautogui>=0.9.54
+pyperclip>=1.9.0
